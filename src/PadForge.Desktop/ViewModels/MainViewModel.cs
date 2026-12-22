@@ -1876,19 +1876,33 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private async Task StopRealRoutingAsync()
     {
-        await _session.StopRealRoutingAsync();
-        RealRoutingStatus = "Enrutamiento detenido. Dispositivos virtuales eliminados y configuración de aislamiento verificada.";
-        StatusMessage = RealRoutingStatus;
+        var result = await _session.StopRealRoutingAsync();
+        RealRoutingStatus = result.SummaryMessage;
+        StatusMessage = result.SummaryMessage;
+        HasPendingRecovery = result.RequiresRecovery;
+        if (result.RequiresRecovery)
+        {
+            IsolationRecoveryStatus = result.SummaryMessage;
+        }
+
         NotifyOperationalStatusChanged();
         RefreshLifecycleLog();
     }
 
     private async Task EmergencyStopAsync()
     {
-        await _session.EmergencyStopAsync();
-        RealRoutingStatus = $"PARADA DE EMERGENCIA ejecutada ({_globalEmergencyHotkeyText} / {_emergencyHotkeyText}). Salidas neutralizadas y virtuales eliminados.";
-        VirtualLabStatus = "ViGEmBus experimental: detenido por emergencia (0 activos).";
+        var result = await _session.EmergencyStopAsync();
+        RealRoutingStatus = $"{result.SummaryMessage} ({_globalEmergencyHotkeyText} / {_emergencyHotkeyText})";
+        VirtualLabStatus = result.VirtualsRemovedSucceeded
+            ? $"ViGEmBus: detenido ({result.RemainingVirtualCount} activos)."
+            : $"ViGEmBus: atención — {result.SummaryMessage}";
         StatusMessage = RealRoutingStatus;
+        HasPendingRecovery = result.RequiresRecovery;
+        if (result.RequiresRecovery)
+        {
+            IsolationRecoveryStatus = result.SummaryMessage;
+        }
+
         NotifyOperationalStatusChanged();
         RefreshLifecycleLog();
     }
@@ -1909,7 +1923,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
 
         var stateLabel = IsRealRoutingActive ? "ACTIVA" : "En espera";
-        return $"Ruta {index} [{stateLabel}] {controller.CustomName} ({profile?.Name ?? "Identity"}) | IN: {controller.InputButtonsText} | OUT: {controller.OutputButtonsText}";
+        var avail = controller.IsConnected ? "disponible" : "desconectado";
+        var keyHint = controller.PersistentKey.Contains('#')
+            ? controller.PersistentKey[(controller.PersistentKey.LastIndexOf('#') + 1)..]
+            : controller.PersistentKey;
+        return $"Ruta {index} [{stateLabel}] {controller.CustomName} [{keyHint}] ({profile?.Name ?? "Identity"}, {avail}) | IN: {controller.InputButtonsText} | OUT: {controller.OutputButtonsText}";
     }
 
     private async Task CreateExperimentalVirtualAsync(string virtualId)

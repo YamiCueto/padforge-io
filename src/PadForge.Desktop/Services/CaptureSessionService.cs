@@ -396,38 +396,52 @@ public sealed class CaptureSessionService : IDisposable
                 cancellationToken).ConfigureAwait(false);
 
             Volatile.Write(ref _isRealRoutingActive, true);
-            Volatile.Write(ref _isGameModeActive, enableIsolation);
+            Volatile.Write(ref _isGameModeActive, false);
+            Volatile.Write(ref _isExternalIsolationVerified, false);
 
             var routeText = SpanishText.FormatRoutes(routes.Count);
             if (!enableIsolation)
             {
-                Volatile.Write(ref _isExternalIsolationVerified, false);
                 SetOperationalMode(OperationalMode.RoutingExperimental);
                 return (true, $"Enrutamiento experimental activo para {routeText}. Los mandos físicos y virtuales pueden producir entradas duplicadas.");
             }
 
-            var probeCheck = await VerifyExternalIsolationAsync(routes.Count).ConfigureAwait(false);
-            Volatile.Write(ref _isExternalIsolationVerified, probeCheck.Verified);
-            SetOperationalMode(probeCheck.Verified ? OperationalMode.GameModeActive : OperationalMode.IsolationApplied);
+            var finalized = await GameModeOrchestrator.FinalizeIsolationAsync(
+                routes.Count,
+                VerifyExternalIsolationAsync,
+                () => Volatile.Read(ref _emergencyRequested) != 0,
+                _ => RunIndependentCleanupStagesAsync(hadIsolation: true, stopRealEngine: true, isEmergency: Volatile.Read(ref _emergencyRequested) != 0),
+                cancellationToken).ConfigureAwait(false);
 
-            return probeCheck.Verified
-                ? (true, $"Modo juego activo para {routeText}. Aislamiento externo verificado por PadForge.IsolationProbe.")
-                : (true, $"Aislamiento aplicado en HidHide para {routeText}, pero verificación externa pendiente: {probeCheck.Message}");
+            Volatile.Write(ref _isRealRoutingActive, finalized.Success);
+            Volatile.Write(ref _isGameModeActive, finalized.IsGameModeActive);
+            Volatile.Write(ref _isExternalIsolationVerified, finalized.IsExternalIsolationVerified);
+            SetOperationalMode(finalized.ResultingMode);
+
+            if (!finalized.Success)
+            {
+                return (false, finalized.Message);
+            }
+
+            var accessCheck = await _gameInputSource.ReadFramesAsync(CancellationToken.None).ConfigureAwait(false);
+            var accessiblePhysical = accessCheck.Count(f => f.IsConnected && verifiedByKey.ContainsKey(_identityResolver.Resolve(f.Descriptor).PersistentKey));
+            var accessNote = accessiblePhysical == routes.Count
+                ? $"Acceso físico verificado en PADFORGE ({SpanishText.FormatDevices(accessiblePhysical)} disponibles; en reposo hasta recibir pulsaciones)."
+                : $"Aviso: {accessiblePhysical}/{routes.Count} mandos físicos visibles tras aislar.";
+            return (true, $"{finalized.Message} {accessNote}");
         }
         catch (Exception ex)
         {
-            var cleanupErrors = await RunIndependentCleanupStagesAsync(
+            var cleanup = await RunIndependentCleanupStagesAsync(
                 hadIsolation: isolationStarted || _isolationService.ActiveRecord is not null,
-                stopRealEngine: virtualsAttempted).ConfigureAwait(false);
+                stopRealEngine: virtualsAttempted,
+                isEmergency: Volatile.Read(ref _emergencyRequested) != 0).ConfigureAwait(false);
 
-            SetOperationalMode(cleanupErrors.RequiresRecovery
+            SetOperationalMode(cleanup.RequiresRecovery
                 ? OperationalMode.RecoveryRequired
                 : (Volatile.Read(ref _emergencyRequested) != 0 ? OperationalMode.EmergencyStopped : OperationalMode.Faulted));
 
-            var detail = cleanupErrors.Errors.Count == 0
-                ? "Rollback completado."
-                : $"Rollback con errores: {string.Join(" | ", cleanupErrors.Errors)}";
-            return (false, $"Error iniciando enrutamiento: {ex.Message} — {detail}");
+            return (false, $"Error iniciando enrutamiento: {ex.Message} — {cleanup.SummaryMessage}");
         }
         finally
         {
@@ -435,19 +449,19 @@ public sealed class CaptureSessionService : IDisposable
         }
     }
 
-    public async Task StopRealRoutingAsync(CancellationToken cancellationToken = default)
+    public async Task<StopOperationResult> StopRealRoutingAsync(CancellationToken cancellationToken = default)
     {
         await _sessionGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
         try
         {
             SetOperationalMode(OperationalMode.Stopping);
             var hadIsolation = Volatile.Read(ref _isGameModeActive) || _isolationService.ActiveRecord is not null;
-            var cleanup = await RunIndependentCleanupStagesAsync(hadIsolation, stopRealEngine: true).ConfigureAwait(false);
+            var cleanup = await RunIndependentCleanupStagesAsync(hadIsolation, stopRealEngine: true, isEmergency: false).ConfigureAwait(false);
 
-            if (cleanup.RequiresRecovery)
+            if (cleanup.RequiresRecovery || !cleanup.Succeeded)
             {
-                SetOperationalMode(OperationalMode.RecoveryRequired);
-                return;
+                SetOperationalMode(cleanup.RequiresRecovery ? OperationalMode.RecoveryRequired : OperationalMode.Faulted);
+                return cleanup;
             }
 
             if (!_disposed)
@@ -458,6 +472,8 @@ public sealed class CaptureSessionService : IDisposable
             {
                 SetOperationalMode(OperationalMode.Stopped);
             }
+
+            return cleanup;
         }
         finally
         {
@@ -465,15 +481,16 @@ public sealed class CaptureSessionService : IDisposable
         }
     }
 
-    public async Task EmergencyStopAsync(CancellationToken cancellationToken = default)
+    public async Task<StopOperationResult> EmergencyStopAsync(CancellationToken cancellationToken = default)
     {
         Interlocked.Exchange(ref _emergencyRequested, 1);
         await _sessionGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
         try
         {
             var hadIsolation = Volatile.Read(ref _isGameModeActive) || _isolationService.ActiveRecord is not null;
-            var cleanup = await RunIndependentCleanupStagesAsync(hadIsolation, stopRealEngine: true).ConfigureAwait(false);
+            var cleanup = await RunIndependentCleanupStagesAsync(hadIsolation, stopRealEngine: true, isEmergency: true).ConfigureAwait(false);
             SetOperationalMode(cleanup.RequiresRecovery ? OperationalMode.RecoveryRequired : OperationalMode.EmergencyStopped);
+            return cleanup;
         }
         finally
         {
@@ -481,76 +498,32 @@ public sealed class CaptureSessionService : IDisposable
         }
     }
 
-    private async Task<CleanupResult> RunIndependentCleanupStagesAsync(bool hadIsolation, bool stopRealEngine)
+    private async Task<StopOperationResult> RunIndependentCleanupStagesAsync(bool hadIsolation, bool stopRealEngine, bool isEmergency)
     {
         Volatile.Write(ref _isRealRoutingActive, false);
         Volatile.Write(ref _isGameModeActive, false);
         Volatile.Write(ref _isExternalIsolationVerified, false);
 
-        var errors = new List<string>();
-        var requiresRecovery = false;
-
-        if (stopRealEngine)
-        {
-            try
+        return await GameModeOrchestrator.ExecuteIndependentCleanupAsync(
+            stopRealEngine,
+            hadIsolation || _isolationService.ActiveRecord is not null,
+            ct => _realRoutingEngine.EmergencyStopAsync(ct),
+            ct => _previewCoordinator.NeutralizeAllAsync(ct),
+            async ct =>
             {
-                using var stopTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                await _realRoutingEngine.EmergencyStopAsync(stopTimeout.Token).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                errors.Add($"Motor real: {ex.Message}");
-            }
-        }
-
-        try
-        {
-            using var neutralizeTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-            await _previewCoordinator.NeutralizeAllAsync(neutralizeTimeout.Token).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            errors.Add($"Neutralización vista previa: {ex.Message}");
-        }
-
-        try
-        {
-            using var removeTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-            await RemoveAllRealVirtualsInternalAsync(removeTimeout.Token).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            errors.Add($"Eliminación virtuales: {ex.Message}");
-        }
-
-        if (hadIsolation || _isolationService.ActiveRecord is not null)
-        {
-            try
-            {
-                using var isoTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
-                var restoreOutcome = await _isolationService.EndSessionAsync(isoTimeout.Token).ConfigureAwait(false);
-                if (!restoreOutcome.Succeeded)
-                {
-                    requiresRecovery = true;
-                    errors.Add($"Restauración HidHide: {restoreOutcome.Message}");
-                }
-            }
-            catch (Exception ex)
-            {
-                requiresRecovery = true;
-                errors.Add($"Excepción restaurando HidHide: {ex.Message}");
-            }
-        }
-
-        return new CleanupResult(requiresRecovery, errors);
+                await RemoveAllRealVirtualsInternalAsync(ct).ConfigureAwait(false);
+                return _realViGEmSink.ActiveDeviceIds.Count;
+            },
+            ct => _isolationService.EndSessionAsync(ct),
+            isEmergency).ConfigureAwait(false);
     }
 
-    private static async Task<(bool Verified, string Message)> VerifyExternalIsolationAsync(int expectedRoutes)
+    private static async Task<ExternalProbeResult> VerifyExternalIsolationAsync(int expectedRoutes, CancellationToken cancellationToken)
     {
         var probePath = ResolveIsolationProbePath();
         if (probePath is null)
         {
-            return (false, "PadForge.IsolationProbe.exe no encontrado.");
+            return new ExternalProbeResult(ProbeVerdict.Missing, "PadForge.IsolationProbe.exe no encontrado.");
         }
 
         try
@@ -572,22 +545,28 @@ public sealed class CaptureSessionService : IDisposable
             using var process = Process.Start(psi);
             if (process is null)
             {
-                return (false, "No se pudo iniciar PadForge.IsolationProbe.exe.");
+                return new ExternalProbeResult(ProbeVerdict.Inconclusive, "No se pudo iniciar PadForge.IsolationProbe.exe.");
             }
 
             process.StandardInput.Close();
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(8));
             await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+
             return process.ExitCode switch
             {
-                0 => (true, "PASS"),
-                1 => (false, "La sonda externa detectó visibilidad no deseada."),
-                _ => (false, "Resultado inconcluso de la sonda externa.")
+                0 => new ExternalProbeResult(ProbeVerdict.Pass, "PASS"),
+                1 => new ExternalProbeResult(ProbeVerdict.Fail, "La sonda externa detectó visibilidad no deseada o discrepancia en XInput."),
+                _ => new ExternalProbeResult(ProbeVerdict.Inconclusive, $"La sonda externa devolvió resultado inconcluso (EXIT={process.ExitCode}).")
             };
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return new ExternalProbeResult(ProbeVerdict.Timeout, "La sonda externa excedió el tiempo límite de 8 s.");
         }
         catch (Exception ex)
         {
-            return (false, $"Error ejecutando sonda externa: {ex.Message}");
+            return new ExternalProbeResult(ProbeVerdict.Inconclusive, $"Error ejecutando sonda externa: {ex.Message}");
         }
     }
 
@@ -657,6 +636,4 @@ public sealed class CaptureSessionService : IDisposable
         _directHidSource.Dispose();
         _sessionGate.Dispose();
     }
-
-    private sealed record CleanupResult(bool RequiresRecovery, IReadOnlyList<string> Errors);
 }
