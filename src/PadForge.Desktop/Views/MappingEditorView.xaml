@@ -105,7 +105,7 @@
 
             <StackPanel Grid.Row="1" HorizontalAlignment="Center" Margin="0,4,0,6">
               <TextBlock Text="Pulsa un botón del mando para editarlo" FontSize="14" Foreground="{StaticResource TextSecondaryBrush}" HorizontalAlignment="Center" />
-              <TextBlock Text="Salida en vista previa · Ningún juego está recibiendo cambios todavía" FontSize="11" Foreground="{StaticResource TextMutedBrush}" HorizontalAlignment="Center" Margin="0,3,0,0" />
+              <TextBlock Text="{Binding OperationalDescription}" FontSize="11" Foreground="{StaticResource TextMutedBrush}" HorizontalAlignment="Center" Margin="0,3,0,0" />
             </StackPanel>
           </Grid>
         </Grid>

@@ -25,7 +25,7 @@ public sealed class TrayIconService : IDisposable
         _notifyIcon = new NotifyIcon
         {
             Icon = SystemIcons.Application,
-            Text = "PADFORGE — Vista previa",
+            Text = "PADFORGE — Iniciando",
             ContextMenuStrip = menu,
             Visible = false
         };

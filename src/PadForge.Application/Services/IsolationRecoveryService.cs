@@ -83,12 +83,22 @@ public sealed class IsolationRecoveryService
             }
 
             var verified = await _adapter.GetStateAsync(cancellationToken).ConfigureAwait(false);
+
             foreach (var device in record.AddedHiddenDevices)
             {
                 if (!record.OriginalState.HiddenDeviceInstancePaths.Contains(device, StringComparer.OrdinalIgnoreCase)
                     && verified.HiddenDeviceInstancePaths.Contains(device, StringComparer.OrdinalIgnoreCase))
                 {
                     errors.Add($"Dispositivo aún oculto tras restaurar: {device}");
+                }
+            }
+
+            foreach (var app in record.AddedApplications)
+            {
+                if (!record.OriginalState.AllowedApplications.Contains(app, StringComparer.OrdinalIgnoreCase)
+                    && verified.AllowedApplications.Contains(app, StringComparer.OrdinalIgnoreCase))
+                {
+                    errors.Add($"Aplicación aún autorizada tras restaurar: {app}");
                 }
             }
 

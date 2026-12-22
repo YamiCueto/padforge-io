@@ -92,11 +92,19 @@ public sealed class DeviceIsolationService : IDeviceIsolation
                 return new IsolationSessionOutcome(false, false, "No hay mandos físicos seleccionados para aislar.", null);
             }
 
+            var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenInstanceIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
             foreach (var id in selectedPhysicalIdentities)
             {
                 if (id.Origin != DeviceOrigin.Physical || !id.IsEligibleForCapture)
                 {
                     return new IsolationSessionOutcome(false, false, $"Bloqueado: '{id.InstanceId}' no es un dispositivo físico verificable.", null);
+                }
+
+                if (!seenKeys.Add(id.PersistentKey) || !seenInstanceIds.Add(id.InstanceId))
+                {
+                    return new IsolationSessionOutcome(false, false, $"Bloqueado: identidad duplicada o ambigua detectada ('{id.InstanceId}').", null);
                 }
 
                 if (ownedVirtualIds.Any(v => v.Contains(id.PersistentKey, StringComparison.OrdinalIgnoreCase)
@@ -117,16 +125,13 @@ public sealed class DeviceIsolationService : IDeviceIsolation
             }
 
             var gamingDevices = await _adapter.ListGamingDevicesAsync(cancellationToken).ConfigureAwait(false);
-            var targetsToHide = ResolveExactTargets(selectedPhysicalIdentities, gamingDevices, ownedVirtualIds);
-            if (targetsToHide.Count == 0)
+            var resolution = ResolveTargetsPerIdentity(selectedPhysicalIdentities, gamingDevices, ownedVirtualIds);
+            if (!resolution.Succeeded)
             {
-                return new IsolationSessionOutcome(
-                    false,
-                    false,
-                    "No se encontraron instancias HID activas elegibles en HidHide para los mandos seleccionados.",
-                    originalState);
+                return new IsolationSessionOutcome(false, false, resolution.ErrorMessage, originalState);
             }
 
+            var targetsToHide = resolution.AllTargetPaths;
             var addedApps = new List<string>();
             var addedDevices = new List<string>();
             var willEnableCloak = !originalState.IsCloakingEnabled;
@@ -162,16 +167,19 @@ public sealed class DeviceIsolationService : IDeviceIsolation
             {
                 foreach (var app in addedApps)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     await _adapter.RegisterApplicationAsync(app, cancellationToken).ConfigureAwait(false);
                 }
 
                 foreach (var device in addedDevices)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     await _adapter.HideDeviceAsync(device, cancellationToken).ConfigureAwait(false);
                 }
 
                 if (willEnableCloak)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     await _adapter.SetCloakingEnabledAsync(true, cancellationToken).ConfigureAwait(false);
                 }
 
@@ -197,12 +205,13 @@ public sealed class DeviceIsolationService : IDeviceIsolation
                 return new IsolationSessionOutcome(
                     true,
                     false,
-                    $"Aislamiento verificado para {SpanishText.FormatDevices(targetsToHide.Count)}.",
+                    $"Configuración de HidHide aplicada para {SpanishText.FormatDevices(targetsToHide.Count)} ({SpanishText.FormatRoutes(selectedPhysicalIdentities.Count)}).",
                     verified);
             }
             catch (Exception ex)
             {
-                var rollback = await _recoveryService.RestoreRecordAsync(record, CancellationToken.None).ConfigureAwait(false);
+                using var rollbackTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+                var rollback = await _recoveryService.RestoreRecordAsync(record, rollbackTimeout.Token).ConfigureAwait(false);
                 _activeRecord = rollback.Succeeded ? null : record;
                 return new IsolationSessionOutcome(
                     false,
@@ -221,16 +230,18 @@ public sealed class DeviceIsolationService : IDeviceIsolation
 
     public async Task<IsolationSessionOutcome> EndSessionAsync(CancellationToken cancellationToken)
     {
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        using var boundedCts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var waitToken = cancellationToken.CanBeCanceled ? boundedCts.Token : cancellationToken;
+        await _gate.WaitAsync(waitToken).ConfigureAwait(false);
         try
         {
-            var record = _activeRecord ?? await _recoveryStore.LoadAsync(cancellationToken).ConfigureAwait(false);
+            var record = _activeRecord ?? await _recoveryStore.LoadAsync(boundedCts.Token).ConfigureAwait(false);
             if (record is null)
             {
                 return new IsolationSessionOutcome(true, false, "Sin sesión de aislamiento activa.", null);
             }
 
-            var outcome = await _recoveryService.RestoreRecordAsync(record, cancellationToken).ConfigureAwait(false);
+            var outcome = await _recoveryService.RestoreRecordAsync(record, boundedCts.Token).ConfigureAwait(false);
             if (outcome.Succeeded)
             {
                 _activeRecord = null;
@@ -244,15 +255,18 @@ public sealed class DeviceIsolationService : IDeviceIsolation
         }
     }
 
-    private static List<string> ResolveExactTargets(
+    private static TargetResolutionResult ResolveTargetsPerIdentity(
         IReadOnlyList<DeviceIdentity> identities,
         IReadOnlyList<IsolationGamingDevice> gamingDevices,
         IReadOnlyList<string> ownedVirtualIds)
     {
-        var result = new List<string>();
+        var claimedTargets = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var orderedPaths = new List<string>();
 
         foreach (var identity in identities)
         {
+            var matchesForIdentity = new List<string>();
+
             foreach (var gd in gamingDevices)
             {
                 if (!gd.Present || !gd.GamingDevice)
@@ -271,21 +285,43 @@ public sealed class DeviceIsolationService : IDeviceIsolation
                 }
 
                 if (!string.IsNullOrWhiteSpace(gd.DeviceInstancePath)
-                    && !result.Contains(gd.DeviceInstancePath, StringComparer.OrdinalIgnoreCase))
+                    && !matchesForIdentity.Contains(gd.DeviceInstancePath, StringComparer.OrdinalIgnoreCase))
                 {
-                    result.Add(gd.DeviceInstancePath);
+                    matchesForIdentity.Add(gd.DeviceInstancePath);
                 }
 
                 if (!string.IsNullOrWhiteSpace(gd.BaseContainerDeviceInstancePath)
                     && gd.BaseContainerDeviceInstancePath.StartsWith("USB\\", StringComparison.OrdinalIgnoreCase)
-                    && !result.Contains(gd.BaseContainerDeviceInstancePath, StringComparer.OrdinalIgnoreCase))
+                    && !matchesForIdentity.Contains(gd.BaseContainerDeviceInstancePath, StringComparer.OrdinalIgnoreCase))
                 {
-                    result.Add(gd.BaseContainerDeviceInstancePath);
+                    matchesForIdentity.Add(gd.BaseContainerDeviceInstancePath);
+                }
+            }
+
+            if (matchesForIdentity.Count == 0)
+            {
+                return TargetResolutionResult.Fail(
+                    $"Resolución incompleta: no se encontró ninguna instancia HID activa elegible en HidHide para '{identity.DisplayName}' ({identity.InstanceId}).");
+            }
+
+            foreach (var targetPath in matchesForIdentity)
+            {
+                if (claimedTargets.TryGetValue(targetPath, out var existingOwner)
+                    && !string.Equals(existingOwner, identity.PersistentKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    return TargetResolutionResult.Fail(
+                        $"Resolución ambigua: la instancia '{targetPath}' coincide con dos mandos seleccionados distintos.");
+                }
+
+                claimedTargets[targetPath] = identity.PersistentKey;
+                if (!orderedPaths.Contains(targetPath, StringComparer.OrdinalIgnoreCase))
+                {
+                    orderedPaths.Add(targetPath);
                 }
             }
         }
 
-        return result;
+        return TargetResolutionResult.Ok(orderedPaths);
     }
 
     private static bool IsForbiddenTarget(IsolationGamingDevice device, IReadOnlyList<string> ownedVirtualIds)
@@ -323,4 +359,11 @@ public sealed class DeviceIsolationService : IDeviceIsolation
 
     private static bool MatchesIdentity(string instancePath, DeviceIdentity identity) =>
         string.Equals(instancePath, identity.InstanceId, StringComparison.OrdinalIgnoreCase);
+
+    private sealed record TargetResolutionResult(bool Succeeded, IReadOnlyList<string> AllTargetPaths, string ErrorMessage)
+    {
+        public static TargetResolutionResult Ok(IReadOnlyList<string> paths) => new(true, paths, string.Empty);
+
+        public static TargetResolutionResult Fail(string error) => new(false, [], error);
+    }
 }

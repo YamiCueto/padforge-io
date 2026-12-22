@@ -7,11 +7,12 @@ public enum OperationalMode
     Starting = 2,
     RoutingExperimental = 3,
     IsolationPending = 4,
-    GameModeActive = 5,
-    Stopping = 6,
-    EmergencyStopped = 7,
-    RecoveryRequired = 8,
-    Faulted = 9
+    IsolationApplied = 5,
+    GameModeActive = 6,
+    Stopping = 7,
+    EmergencyStopped = 8,
+    RecoveryRequired = 9,
+    Faulted = 10
 }
 
 public enum OperationalTone
@@ -36,6 +37,7 @@ public sealed record OperationalStatusInfo(
             OperationalMode.Starting => new(mode, "INICIANDO", "Preparando captura y rutas de remapeo.", OperationalTone.Accent),
             OperationalMode.RoutingExperimental => new(mode, "ENRUTAMIENTO EXPERIMENTAL", "Los mandos físicos y virtuales pueden producir entradas duplicadas.", OperationalTone.Warning),
             OperationalMode.IsolationPending => new(mode, "VERIFICANDO AISLAMIENTO", "Comprobando disponibilidad de los mandos.", OperationalTone.Warning),
+            OperationalMode.IsolationApplied => new(mode, "AISLAMIENTO CONFIGURADO", "HidHide aplicado. Pendiente verificación externa y prueba física.", OperationalTone.Warning),
             OperationalMode.GameModeActive => new(mode, "MODO JUEGO ACTIVO", "Remapeo activo y aislamiento verificado.", OperationalTone.Success),
             OperationalMode.Stopping => new(mode, "DETENIENDO", "Neutralizando salidas y liberando dispositivos.", OperationalTone.Neutral),
             OperationalMode.EmergencyStopped => new(mode, "PARADA DE EMERGENCIA", "Remapeo detenido y salidas neutralizadas.", OperationalTone.Error),

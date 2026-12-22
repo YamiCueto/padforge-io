@@ -576,8 +576,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     public string EditorVirtualTargetLabel =>
         _selectedController is null
-            ? "Salida: vista previa simulada"
-            : VirtualOutputTarget.Preview(_selectedController.PersistentKey).DisplayName;
+            ? OperationalTitle
+            : (IsRealRoutingActive
+                ? $"Salida real: Xbox 360 virtual ({_selectedController.CustomName})"
+                : VirtualOutputTarget.Preview(_selectedController.PersistentKey).DisplayName);
 
     public GamepadState EditorLiveState => _selectedController?.InputState ?? GamepadState.Neutral;
 
@@ -866,7 +868,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                     : $"\nMando 2 → {RealRouteController2.CustomName} · {RealRouteProfile2?.Name ?? "Predeterminado"}")
                 : string.Empty;
             var iso = _useHidHideIsolation
-                ? (_session.Isolation.DetectInstallation().IsInstalled ? "HidHide detectado (se verificará al activar)" : "HidHide no disponible")
+                ? (_session.Isolation.DetectInstallation().IsInstalled ? "HidHide detectado (se verificará externamente al activar)" : "HidHide no disponible")
                 : "Sin aislamiento (solo experimental)";
             return $"{r1}{r2}\nSalida → Xbox 360 virtual ({SpanishText.FormatRoutes(RealRouteCount)})\nAislamiento → {iso}";
         }
@@ -1081,10 +1083,16 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 if (RealRouteController1 is null)
                 {
                     RealRouteController1 = card;
+                    RealRouteProfile1 = Profiles.FirstOrDefault(p => p.ProfileId == card.AssignedProfileId) ?? RealRouteProfile1;
                 }
                 else if (RealRouteController2 is null && !ReferenceEquals(RealRouteController1, card))
                 {
                     RealRouteController2 = card;
+                    RealRouteProfile2 = Profiles.FirstOrDefault(p => p.ProfileId == card.AssignedProfileId) ?? RealRouteProfile2;
+                    if (RealRouteCount < 2)
+                    {
+                        RealRouteCount = 2;
+                    }
                 }
             }
 
@@ -1263,6 +1271,16 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             LoadAssignedProfileIntoEditor();
         }
 
+        if (ReferenceEquals(card, RealRouteController1))
+        {
+            RealRouteProfile1 = profile;
+        }
+        else if (ReferenceEquals(card, RealRouteController2))
+        {
+            RealRouteProfile2 = profile;
+        }
+
+        OnPropertyChanged(nameof(GameModeSummaryText));
         StatusMessage = $"Perfil '{profile.Name}' asignado a '{card.CustomName}'.";
     }
 
@@ -1390,7 +1408,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
 
         RefreshEditorIndicators();
-        StatusMessage = "Cambio aplicado en vista previa (sin guardar).";
+        StatusMessage = IsRealRoutingActive
+            ? "Cambio aplicado en ruta activa (sin guardar)."
+            : "Cambio aplicado en vista previa (sin guardar).";
     }
 
     private void UndoEdit()
@@ -1460,7 +1480,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         EditingProfile.IsDirty = false;
         HasUnsavedEditorChanges = false;
         RefreshEditorIndicators();
-        StatusMessage = $"Perfil '{profile.Name}' guardado localmente (vista previa simulada).";
+        StatusMessage = $"Perfil '{profile.Name}' guardado localmente.";
     }
 
     private void RefreshEditorIndicators()

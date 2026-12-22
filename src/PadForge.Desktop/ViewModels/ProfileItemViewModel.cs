@@ -42,8 +42,8 @@ public sealed class ProfileItemViewModel : ObservableObject
 
     public string Note =>
         _profile.ProfileId == DefaultProfilesFactory.EFootballExampleProfileId
-            ? "Perfil de ejemplo editable — compatibilidad con eFootball no validada."
-            : "Perfil local editable (solo vista previa simulada).";
+            ? "Perfil de ejemplo editable (X ↔ Y) — compatibilidad con eFootball pendiente de validación manual."
+            : "Perfil local editable.";
 
     public ProfileValidationResult Validation => ProfileValidator.Validate(_profile);
 
