@@ -7,7 +7,7 @@
 [![.NET](https://img.shields.io/badge/.NET-10.0.404-845EF7?style=for-the-badge&logo=dotnet&logoColor=white)](global.json)
 [![Platform](https://img.shields.io/badge/Windows-11%20x64-0E0D1B?style=for-the-badge&logo=windows11&logoColor=A081FF)](docs/ARCHITECTURE.md)
 [![UI](https://img.shields.io/badge/UI-WPF%20%7C%20MVVM-6D48E5?style=for-the-badge)](docs/UI_DESIGN_SYSTEM.md)
-[![Tests](https://img.shields.io/badge/Tests-98%2F98%20Passing-22D38A?style=for-the-badge)](docs/SPRINT_03_2_REPORT.md)
+[![Tests](https://img.shields.io/badge/Tests-105%2F105%20Passing-22D38A?style=for-the-badge)](docs/SPRINT_04_1_REPORT.md)
 [![Warnings](https://img.shields.io/badge/Warnings-0-22D38A?style=for-the-badge)](PadForge.slnx)
 [![Output](https://img.shields.io/badge/Salida%20Virtual-Vista%20Previa-F5B02B?style=for-the-badge)](docs/reviews/GATE_B_VIRTUAL_EMULATION.md)
 
@@ -22,8 +22,8 @@
 ---
 
 > [!IMPORTANT]
-> **Estado actual (Sprint 3.2 + 4.0):** motor de remapeo desacoplado en segundo plano (`RemappingEngineService`), callbacks nativos de `GameInput v4`, neutralización transaccional, **98/98 pruebas aprobadas** y **enrutamiento real experimental manual** (`GameInput v4 → ViGEmBus`) aislado dentro de **Diagnóstico** con parada de emergencia (`Ctrl+Shift+F12`).  
-> El inicio de la aplicación permanece siempre en **modo seguro** (sin crear dispositivos virtuales). Sin `HidHide` instalado, no se declara compatibilidad con juegos (como eFootball).
+> **Estado actual (Sprint 4.1):** **105/105 pruebas aprobadas**, estado operacional único (`OperationalMode`), atajo global de emergencia `Ctrl+Alt+Shift+F10` (`RegisterHotKey`), integración transaccional con **HidHide** (detectado `CLI 1.5.230.0` / `Driver 1.4.181.0`, actualmente `--cloak-off`), herramienta externa **`PadForge.IsolationProbe`**, botón **ACTIVAR MODO JUEGO** y opción de minimizar a la bandeja del sistema.  
+> PADFORGE siempre arranca en **modo seguro** sin ocultar dispositivos ni crear virtuales. Falta validación interactiva del propietario en Modo Juego y compatibilidad con eFootball.
 
 ---
 
@@ -215,7 +215,8 @@ flowchart LR
 | **Sprint 3** | Sistema de diseño oscuro, catálogo lógico, editor visual y CRUD JSON de perfiles | `77/77` | `PASS` (base funcional UI) |
 | **Sprint 3.1** | Rediseño de alta fidelidad con PNGs `1536×1024`, galería `3×2`, `MappingInspector` y vistas modulares | `89/89` | Funcionalidad: **`PASS`** · Visual: **`PASS`** *(parcial en 2K/4K real)* |
 | **Sprint 3.2** | Motor desacoplado (`RemappingEngineService`), callbacks `GameInput v4`, neutralización transaccional y perfil eFootball `X ↔ Y` | **`98/98`** | **`PASS`** |
-| **Sprint 4.0** | Enrutamiento real experimental (`1–2` rutas), prevención de bucles y parada de emergencia (`Ctrl+Shift+F12`) | **`98/98`** | Lab: **`PASS`** · Gate C / eFootball: **`INCONCLUSIVE`** *(sin `HidHide`)* |
+| **Sprint 4.0** | Enrutamiento real experimental (`1–2` rutas), prevención de bucles y parada de emergencia (`Ctrl+Shift+F12`) | `98/98` | Lab: **`PASS`** · Gate C: **`INCONCLUSIVE`** |
+| **Sprint 4.1** | Estado operacional único, atajo global `Ctrl+Alt+Shift+F10`, aislamiento transaccional `HidHide`, `PadForge.IsolationProbe` y Modo Juego | **`105/105`** | Impl/Tests: **`PASS`** · Modo Juego / eFootball: **`INCONCLUSIVE`** |
 
 ---
 
@@ -288,7 +289,8 @@ powershell -ExecutionPolicy Bypass -File scripts/Test-XInput.ps1
 | Categoría | Documentos |
 | --- | --- |
 | **Arquitectura y diseño** | [`ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`UI_DESIGN_SYSTEM.md`](docs/UI_DESIGN_SYSTEM.md) · [`CONTROLLER_ARTWORK_SPEC.md`](docs/CONTROLLER_ARTWORK_SPEC.md) · [`CONTROLLER_LAYOUTS.md`](docs/CONTROLLER_LAYOUTS.md) · [`HELYUM.md`](docs/design/HELYUM.md) |
-| **Decisiones (ADRs)** | [`ADR-001`](docs/adr/ADR-001-ARCHITECTURE.md) · [`ADR-002`](docs/adr/ADR-002-INPUT-CAPTURE.md) · [`ADR-003`](docs/adr/ADR-003-VIRTUAL-OUTPUT.md) · [`ADR-004`](docs/adr/ADR-004-UI-ARCHITECTURE.md) · [`ADR-005`](docs/adr/ADR-005-ENGINE-LIFECYCLE.md) · [`ADR-006`](docs/adr/ADR-006-REAL-ROUTING.md) |
+| **Decisiones (ADRs)** | [`ADR-001`](docs/adr/ADR-001-ARCHITECTURE.md) · [`ADR-002`](docs/adr/ADR-002-INPUT-CAPTURE.md) · [`ADR-003`](docs/adr/ADR-003-VIRTUAL-OUTPUT.md) · [`ADR-004`](docs/adr/ADR-004-UI-ARCHITECTURE.md) · [`ADR-005`](docs/adr/ADR-005-ENGINE-LIFECYCLE.md) · [`ADR-006`](docs/adr/ADR-006-REAL-ROUTING.md) · [`ADR-007`](docs/adr/ADR-007-DEVICE-ISOLATION.md) |
+| **Guías operativas** | [`HIDHIDE_SETUP.md`](docs/HIDHIDE_SETUP.md) · [`RECOVERY_GUIDE.md`](docs/RECOVERY_GUIDE.md) |
 | **Revisiones y Gates** | [`SPRINT_00_TECHNICAL_REVIEW.md`](docs/reviews/SPRINT_00_TECHNICAL_REVIEW.md) · [`GATE_A_DEVICE_IDENTITY.md`](docs/reviews/GATE_A_DEVICE_IDENTITY.md) · [`GATE_B_VIRTUAL_EMULATION.md`](docs/reviews/GATE_B_VIRTUAL_EMULATION.md) · [`GATE_C_ROUTING_AND_ISOLATION.md`](docs/reviews/GATE_C_ROUTING_AND_ISOLATION.md) |
-| **Reportes de Sprint** | [`Sprint 0`](docs/SPRINT_00_REPORT.md) · [`Sprint 1`](docs/SPRINT_01_REPORT.md) · [`Sprint 1.1`](docs/SPRINT_01_1_REPORT.md) · [`Sprint 2`](docs/SPRINT_02_REPORT.md) · [`Sprint 3`](docs/SPRINT_03_REPORT.md) · [`Sprint 3.1`](docs/SPRINT_03_1_REPORT.md) · [`Sprint 3.2`](docs/SPRINT_03_2_REPORT.md) · [`Sprint 4.0`](docs/SPRINT_04_REPORT.md) |
+| **Reportes de Sprint** | [`Sprint 0`](docs/SPRINT_00_REPORT.md) · [`Sprint 1`](docs/SPRINT_01_REPORT.md) · [`Sprint 1.1`](docs/SPRINT_01_1_REPORT.md) · [`Sprint 2`](docs/SPRINT_02_REPORT.md) · [`Sprint 3`](docs/SPRINT_03_REPORT.md) · [`Sprint 3.1`](docs/SPRINT_03_1_REPORT.md) · [`Sprint 3.2`](docs/SPRINT_03_2_REPORT.md) · [`Sprint 4.0`](docs/SPRINT_04_REPORT.md) · [`Sprint 4.1`](docs/SPRINT_04_1_REPORT.md) |
 | **Reglas del repo** | [`AGENTS.md`](AGENTS.md) |

@@ -1,4 +1,4 @@
-namespace PadForge.Desktop.ViewModels;
+namespace PadForge.Application.Services;
 
 public static class SpanishText
 {
@@ -16,4 +16,16 @@ public static class SpanishText
         var triggers = triggerCount == 1 ? "1 gatillo" : $"{triggerCount} gatillos";
         return $"{buttons} · {triggers}";
     }
+
+    public static string FormatRoutes(int count) =>
+        count == 1 ? "1 ruta" : $"{count} rutas";
+
+    public static string FormatDevices(int count) =>
+        count == 1 ? "1 dispositivo" : $"{count} dispositivos";
+
+    public static string FormatFreeSlots(int count) =>
+        count == 1 ? "1 slot libre" : $"{count} slots libres";
+
+    public static string FormatVirtualControllers(int count) =>
+        count == 1 ? "1 mando virtual" : $"{count} mandos virtuales";
 }

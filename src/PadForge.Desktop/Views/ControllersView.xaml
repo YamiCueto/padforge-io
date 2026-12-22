@@ -13,7 +13,11 @@
           <TextBlock Text="Mis mandos" FontSize="28" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" />
           <TextBlock Text="Pulsa cualquier botón físico para resaltar el mando correspondiente." FontSize="14" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,4,0,0" />
         </StackPanel>
-        <Button Grid.Column="1" Style="{StaticResource SecondaryButtonStyle}" Content="Elegir plantilla" VerticalAlignment="Center" Command="{Binding NavigateCommand}" CommandParameter="Templates" />
+        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+          <Button Style="{StaticResource PrimaryButtonStyle}" Content="ACTIVAR MODO JUEGO" Visibility="{Binding IsNotGameModeActive, Converter={StaticResource BoolToVis}}" Command="{Binding ActivateGameModeCommand}" Margin="0,0,10,0" />
+          <Button Style="{StaticResource DangerButtonStyle}" Content="Desactivar modo juego" Visibility="{Binding IsGameModeActive, Converter={StaticResource BoolToVis}}" Command="{Binding DeactivateGameModeCommand}" Margin="0,0,10,0" />
+          <Button Style="{StaticResource SecondaryButtonStyle}" Content="Elegir plantilla" Command="{Binding NavigateCommand}" CommandParameter="Templates" />
+        </StackPanel>
       </Grid>
 
       <Border Style="{StaticResource CardStyle}" Visibility="{Binding HasNoControllers, Converter={StaticResource BoolToVis}}" Padding="44" Margin="0,18,0,0">

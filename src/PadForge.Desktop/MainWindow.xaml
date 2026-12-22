@@ -40,12 +40,51 @@
                 Margin="14,8,14,16"
                 Padding="12,10"
                 CornerRadius="12"
-                Background="#1A1530"
-                BorderBrush="#352B63"
                 BorderThickness="1">
+          <Border.Style>
+            <Style TargetType="Border">
+              <Setter Property="Background" Value="#1A1530" />
+              <Setter Property="BorderBrush" Value="#352B63" />
+              <Style.Triggers>
+                <DataTrigger Binding="{Binding OperationalTone}" Value="Success">
+                  <Setter Property="Background" Value="{StaticResource SuccessSoftBrush}" />
+                  <Setter Property="BorderBrush" Value="{StaticResource SuccessBrush}" />
+                </DataTrigger>
+                <DataTrigger Binding="{Binding OperationalTone}" Value="Warning">
+                  <Setter Property="Background" Value="{StaticResource WarningSoftBrush}" />
+                  <Setter Property="BorderBrush" Value="{StaticResource WarningBrush}" />
+                </DataTrigger>
+                <DataTrigger Binding="{Binding OperationalTone}" Value="Error">
+                  <Setter Property="Background" Value="{StaticResource ErrorSoftBrush}" />
+                  <Setter Property="BorderBrush" Value="{StaticResource ErrorBrush}" />
+                </DataTrigger>
+                <DataTrigger Binding="{Binding OperationalTone}" Value="Neutral">
+                  <Setter Property="Background" Value="#171625" />
+                  <Setter Property="BorderBrush" Value="{StaticResource BorderSubtleBrush}" />
+                </DataTrigger>
+              </Style.Triggers>
+            </Style>
+          </Border.Style>
           <StackPanel>
-            <TextBlock Text="Vista previa activa" FontSize="11" FontWeight="SemiBold" Foreground="#C4B5FD" />
-            <TextBlock Text="La salida hacia juegos reales sigue desactivada." FontSize="10.5" Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,3,0,0" />
+            <TextBlock Text="{Binding OperationalTitle}" FontSize="10.5" FontWeight="Bold">
+              <TextBlock.Style>
+                <Style TargetType="TextBlock">
+                  <Setter Property="Foreground" Value="#C4B5FD" />
+                  <Style.Triggers>
+                    <DataTrigger Binding="{Binding OperationalTone}" Value="Success">
+                      <Setter Property="Foreground" Value="#86EFAC" />
+                    </DataTrigger>
+                    <DataTrigger Binding="{Binding OperationalTone}" Value="Warning">
+                      <Setter Property="Foreground" Value="#FCD34D" />
+                    </DataTrigger>
+                    <DataTrigger Binding="{Binding OperationalTone}" Value="Error">
+                      <Setter Property="Foreground" Value="#FCA5A5" />
+                    </DataTrigger>
+                  </Style.Triggers>
+                </Style>
+              </TextBlock.Style>
+            </TextBlock>
+            <TextBlock Text="{Binding OperationalDescription}" FontSize="10.5" Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,3,0,0" />
           </StackPanel>
         </Border>
 

@@ -19,13 +19,16 @@ public sealed class CaptureSessionService : IDisposable
     private readonly SimulatedVirtualGamepadSink _previewSink;
     private readonly ViGEmVirtualGamepadSink _realViGEmSink;
     private readonly XInputDiagnosticProbe _xinputProbe;
+    private readonly DeviceIsolationService _isolationService;
     private readonly RemappingEngineService _previewEngine;
     private readonly RemappingEngineService _realRoutingEngine;
     private readonly object _gate = new();
     private RemappingCoordinator _previewCoordinator;
     private RemappingCoordinator? _realRoutingCoordinator;
     private CaptureMode _activeMode = CaptureMode.Simulated;
+    private int _operationalMode = (int)OperationalMode.Stopped;
     private bool _isRealRoutingActive;
+    private bool _isGameModeActive;
     private bool _disposed;
 
     public CaptureSessionService(
@@ -36,7 +39,8 @@ public sealed class CaptureSessionService : IDisposable
         IMappingEngine mappingEngine,
         SimulatedVirtualGamepadSink previewSink,
         ViGEmVirtualGamepadSink realViGEmSink,
-        XInputDiagnosticProbe xinputProbe)
+        XInputDiagnosticProbe xinputProbe,
+        DeviceIsolationService isolationService)
     {
         _simulatedSource = simulatedSource;
         _gameInputSource = gameInputSource;
@@ -46,6 +50,7 @@ public sealed class CaptureSessionService : IDisposable
         _previewSink = previewSink;
         _realViGEmSink = realViGEmSink;
         _xinputProbe = xinputProbe;
+        _isolationService = isolationService;
 
         _previewEngine = new RemappingEngineService(TimeSpan.FromMilliseconds(4));
         _realRoutingEngine = new RemappingEngineService(TimeSpan.FromMilliseconds(2));
@@ -59,20 +64,20 @@ public sealed class CaptureSessionService : IDisposable
 
     public CaptureMode ActiveMode => _activeMode;
 
+    public OperationalMode CurrentOperationalMode => (OperationalMode)Volatile.Read(ref _operationalMode);
+
+    public OperationalStatusInfo CurrentOperationalStatus => OperationalStatusInfo.For(CurrentOperationalMode);
+
     public bool IsRealRoutingActive => Volatile.Read(ref _isRealRoutingActive);
 
-    public EngineLifecycleState PreviewEngineState => _previewEngine.State;
+    public bool IsGameModeActive => Volatile.Read(ref _isGameModeActive);
 
-    public EngineLifecycleState RealRoutingEngineState => _realRoutingEngine.State;
+    public DeviceIsolationService Isolation => _isolationService;
 
     public int PreviewNeutralizeCount => _previewSink.NeutralizeCount;
 
     public IReadOnlyList<DevicePipelineSnapshot> CurrentDisplaySnapshots =>
         IsRealRoutingActive ? _realRoutingEngine.CurrentSnapshot : _previewEngine.CurrentSnapshot;
-
-    public IReadOnlyList<DevicePipelineSnapshot> CurrentPreviewSnapshots => _previewEngine.CurrentSnapshot;
-
-    public IReadOnlyList<DevicePipelineSnapshot> CurrentRealRoutingSnapshots => _realRoutingEngine.CurrentSnapshot;
 
     public EngineMetricsSnapshot GetPreviewMetrics() => _previewEngine.GetMetricsSnapshot();
 
@@ -100,6 +105,16 @@ public sealed class CaptureSessionService : IDisposable
 
     public int LastGameInputHResult => _gameInputSource.LastInitializeHResult;
 
+    public async Task<IsolationRecoveryRecord?> GetPendingIsolationRecoveryAsync(CancellationToken cancellationToken = default) =>
+        await _isolationService.GetPendingRecoveryAsync(cancellationToken).ConfigureAwait(false);
+
+    public async Task<IsolationSessionOutcome> RecoverPendingIsolationAsync(CancellationToken cancellationToken = default)
+    {
+        var outcome = await _isolationService.RecoverPendingAsync(cancellationToken).ConfigureAwait(false);
+        SetOperationalMode(outcome.Succeeded ? OperationalMode.Preview : OperationalMode.RecoveryRequired);
+        return outcome;
+    }
+
     public async Task StartPreviewEngineAsync(CancellationToken cancellationToken = default)
     {
         if (_disposed)
@@ -109,11 +124,17 @@ public sealed class CaptureSessionService : IDisposable
 
         IInputCaptureEventSource? eventSource = _activeMode == CaptureMode.GameInputV4 ? _gameInputSource : null;
         await _previewEngine.StartAsync(_previewCoordinator, eventSource, null, cancellationToken).ConfigureAwait(false);
+        if (!IsRealRoutingActive && CurrentOperationalMode != OperationalMode.RecoveryRequired)
+        {
+            SetOperationalMode(OperationalMode.Preview);
+        }
     }
 
     public async Task StopPreviewEngineAsync(CancellationToken cancellationToken = default)
     {
+        SetOperationalMode(OperationalMode.Stopping);
         await _previewEngine.StopAsync(neutralizeOutputs: true, cancellationToken).ConfigureAwait(false);
+        SetOperationalMode(OperationalMode.Stopped);
     }
 
     public async Task<string> SwitchPreviewModeAsync(CaptureMode mode, CancellationToken cancellationToken = default)
@@ -123,43 +144,19 @@ public sealed class CaptureSessionService : IDisposable
             return $"Modo {mode} ya activo.";
         }
 
+        SetOperationalMode(OperationalMode.Starting);
         await _previewEngine.StopAsync(neutralizeOutputs: true, cancellationToken).ConfigureAwait(false);
         await _previewSink.NeutralizeAllAsync(cancellationToken).ConfigureAwait(false);
 
         lock (_gate)
         {
             _activeMode = mode;
-            switch (mode)
+            _previewCoordinator = mode switch
             {
-                case CaptureMode.GameInputV4:
-                    _gameInputSource.EnsureInitialized();
-                    _previewCoordinator = new RemappingCoordinator(
-                        _gameInputSource,
-                        _identityResolver,
-                        _mappingEngine,
-                        _previewSink,
-                        _previewEngine.Metrics);
-                    break;
-
-                case CaptureMode.DirectHid:
-                    _directHidSource.RequestRescan();
-                    _previewCoordinator = new RemappingCoordinator(
-                        _directHidSource,
-                        _identityResolver,
-                        _mappingEngine,
-                        _previewSink,
-                        _previewEngine.Metrics);
-                    break;
-
-                default:
-                    _previewCoordinator = new RemappingCoordinator(
-                        _simulatedSource,
-                        _identityResolver,
-                        _mappingEngine,
-                        _previewSink,
-                        _previewEngine.Metrics);
-                    break;
-            }
+                CaptureMode.GameInputV4 => CreateGameInputCoordinator(),
+                CaptureMode.DirectHid => CreateDirectHidCoordinator(),
+                _ => new RemappingCoordinator(_simulatedSource, _identityResolver, _mappingEngine, _previewSink, _previewEngine.Metrics)
+            };
         }
 
         await StartPreviewEngineAsync(cancellationToken).ConfigureAwait(false);
@@ -206,9 +203,21 @@ public sealed class CaptureSessionService : IDisposable
         await _previewCoordinator.NeutralizeAllAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<(bool Success, string Message)> StartRealRoutingAsync(
+    public Task<(bool Success, string Message)> StartRealRoutingAsync(
         IReadOnlyList<(string PersistentKey, MappingProfile Profile)> routes,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        StartRoutingCoreAsync(routes, enableIsolation: false, cancellationToken);
+
+    public Task<(bool Success, string Message)> ActivateGameModeAsync(
+        IReadOnlyList<(string PersistentKey, MappingProfile Profile)> routes,
+        bool useHidHideIsolation,
+        CancellationToken cancellationToken = default) =>
+        StartRoutingCoreAsync(routes, enableIsolation: useHidHideIsolation, cancellationToken);
+
+    private async Task<(bool Success, string Message)> StartRoutingCoreAsync(
+        IReadOnlyList<(string PersistentKey, MappingProfile Profile)> routes,
+        bool enableIsolation,
+        CancellationToken cancellationToken)
     {
         if (routes.Count == 0)
         {
@@ -223,17 +232,28 @@ public sealed class CaptureSessionService : IDisposable
 
         if (routes.Count > 2)
         {
-            return (false, "Bloqueado: el laboratorio Sprint 4.0 admite máximo 2 rutas simultáneas.");
+            return (false, "Bloqueado: se admiten máximo 2 rutas simultáneas.");
         }
 
         if (IsRealRoutingActive)
         {
-            return (false, "El enrutamiento real ya está activo. Detenlo antes de reconfigurar.");
+            return (false, "El enrutamiento ya está activo. Detenlo antes de reconfigurar.");
         }
 
+        if (enableIsolation)
+        {
+            var install = _isolationService.DetectInstallation();
+            if (!install.IsInstalled)
+            {
+                return (false, $"No se puede activar Modo Juego con aislamiento: {install.Reason}");
+            }
+        }
+
+        SetOperationalMode(OperationalMode.Starting);
         _gameInputSource.EnsureInitialized();
         if (!_gameInputSource.IsRuntimeAvailable)
         {
+            SetOperationalMode(OperationalMode.Faulted);
             return (false, $"GameInput v4 no está disponible (0x{_gameInputSource.LastInitializeHResult:X8}).");
         }
 
@@ -244,27 +264,52 @@ public sealed class CaptureSessionService : IDisposable
         if (freeSlots < routes.Count)
         {
             await StartPreviewEngineAsync(CancellationToken.None).ConfigureAwait(false);
-            return (false, $"Slots XInput insuficientes: {freeSlots} libre(s) y se requieren {routes.Count}.");
+            return (false, $"Slots XInput insuficientes: {SpanishText.FormatFreeSlots(freeSlots)} y se requieren {SpanishText.FormatRoutes(routes.Count)}.");
         }
 
         var discoveryFrames = await _gameInputSource.ReadFramesAsync(cancellationToken).ConfigureAwait(false);
-        var verifiedPhysicalKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var verifiedByKey = new Dictionary<string, DeviceIdentity>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var frame in discoveryFrames)
         {
             var identity = _identityResolver.Resolve(frame.Descriptor);
             if (identity.Origin == DeviceOrigin.Physical && identity.IsEligibleForCapture && frame.IsConnected)
             {
-                verifiedPhysicalKeys.Add(identity.PersistentKey);
+                verifiedByKey[identity.PersistentKey] = identity;
             }
         }
 
+        var selectedIdentities = new List<DeviceIdentity>();
         foreach (var route in routes)
         {
-            if (string.IsNullOrWhiteSpace(route.PersistentKey) || !verifiedPhysicalKeys.Contains(route.PersistentKey))
+            if (string.IsNullOrWhiteSpace(route.PersistentKey) || !verifiedByKey.TryGetValue(route.PersistentKey, out var verifiedId))
             {
                 await StartPreviewEngineAsync(CancellationToken.None).ConfigureAwait(false);
                 return (false, $"Bloqueado: el dispositivo '{route.PersistentKey}' no está verificado como Physical activo o es ambiguo/virtual.");
+            }
+
+            selectedIdentities.Add(verifiedId);
+        }
+
+        var ownedVirtualIds = routes.Select(r => RemappingCoordinator.ToVirtualDeviceId(r.PersistentKey)).ToArray();
+
+        if (enableIsolation)
+        {
+            SetOperationalMode(OperationalMode.IsolationPending);
+            var exePath = Environment.ProcessPath ?? string.Empty;
+            var isoOutcome = await _isolationService.BeginSessionAsync(selectedIdentities, exePath, ownedVirtualIds, cancellationToken).ConfigureAwait(false);
+            if (!isoOutcome.Succeeded)
+            {
+                if (isoOutcome.RequiresRecovery)
+                {
+                    SetOperationalMode(OperationalMode.RecoveryRequired);
+                }
+                else
+                {
+                    await StartPreviewEngineAsync(CancellationToken.None).ConfigureAwait(false);
+                }
+
+                return (false, isoOutcome.Message);
             }
         }
 
@@ -286,9 +331,8 @@ public sealed class CaptureSessionService : IDisposable
 
         try
         {
-            foreach (var route in routes)
+            foreach (var virtualId in ownedVirtualIds)
             {
-                var virtualId = RemappingCoordinator.ToVirtualDeviceId(route.PersistentKey);
                 await _realViGEmSink.EnsureCreatedAsync(virtualId, cancellationToken).ConfigureAwait(false);
             }
 
@@ -304,37 +348,88 @@ public sealed class CaptureSessionService : IDisposable
                 cancellationToken).ConfigureAwait(false);
 
             Volatile.Write(ref _isRealRoutingActive, true);
-            return (true, $"Enrutamiento real activo para {routes.Count} ruta(s). Aislamiento físico no habilitado (HidHide ausente).");
+            Volatile.Write(ref _isGameModeActive, enableIsolation);
+            SetOperationalMode(enableIsolation ? OperationalMode.GameModeActive : OperationalMode.RoutingExperimental);
+
+            var routeText = SpanishText.FormatRoutes(routes.Count);
+            return enableIsolation
+                ? (true, $"Modo juego activo para {routeText} con aislamiento HidHide verificado.")
+                : (true, $"Enrutamiento experimental activo para {routeText}. Los mandos físicos y virtuales pueden producir entradas duplicadas.");
         }
         catch (Exception ex)
         {
             await EmergencyStopAsync(CancellationToken.None).ConfigureAwait(false);
-            return (false, $"Error iniciando enrutamiento real (rollback ejecutado): {ex.Message}");
+            return (false, $"Error iniciando enrutamiento (rollback ejecutado): {ex.Message}");
         }
     }
 
     public async Task StopRealRoutingAsync(CancellationToken cancellationToken = default)
     {
+        SetOperationalMode(OperationalMode.Stopping);
         Volatile.Write(ref _isRealRoutingActive, false);
+        var wasGameMode = Volatile.Read(ref _isGameModeActive);
+        Volatile.Write(ref _isGameModeActive, false);
+
         await _realRoutingEngine.StopAsync(neutralizeOutputs: true, cancellationToken).ConfigureAwait(false);
         await RemoveAllRealVirtualsInternalAsync(cancellationToken).ConfigureAwait(false);
+
+        var needsRecovery = false;
+        if (wasGameMode || _isolationService.ActiveRecord is not null)
+        {
+            var restoreOutcome = await _isolationService.EndSessionAsync(cancellationToken).ConfigureAwait(false);
+            needsRecovery = !restoreOutcome.Succeeded;
+        }
+
+        if (needsRecovery)
+        {
+            SetOperationalMode(OperationalMode.RecoveryRequired);
+            return;
+        }
+
         if (!_disposed)
         {
             await StartPreviewEngineAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        else
+        {
+            SetOperationalMode(OperationalMode.Stopped);
         }
     }
 
     public async Task EmergencyStopAsync(CancellationToken cancellationToken = default)
     {
         Volatile.Write(ref _isRealRoutingActive, false);
+        var hadIsolation = Volatile.Read(ref _isGameModeActive) || _isolationService.ActiveRecord is not null;
+        Volatile.Write(ref _isGameModeActive, false);
+
         await _realRoutingEngine.EmergencyStopAsync(cancellationToken).ConfigureAwait(false);
         await _previewCoordinator.NeutralizeAllAsync(cancellationToken).ConfigureAwait(false);
         await RemoveAllRealVirtualsInternalAsync(cancellationToken).ConfigureAwait(false);
-        if (!_disposed)
+
+        var needsRecovery = false;
+        if (hadIsolation)
         {
-            await StartPreviewEngineAsync(CancellationToken.None).ConfigureAwait(false);
+            var restoreOutcome = await _isolationService.EndSessionAsync(cancellationToken).ConfigureAwait(false);
+            needsRecovery = !restoreOutcome.Succeeded;
         }
+
+        SetOperationalMode(needsRecovery ? OperationalMode.RecoveryRequired : OperationalMode.EmergencyStopped);
     }
+
+    private RemappingCoordinator CreateGameInputCoordinator()
+    {
+        _gameInputSource.EnsureInitialized();
+        return new RemappingCoordinator(_gameInputSource, _identityResolver, _mappingEngine, _previewSink, _previewEngine.Metrics);
+    }
+
+    private RemappingCoordinator CreateDirectHidCoordinator()
+    {
+        _directHidSource.RequestRescan();
+        return new RemappingCoordinator(_directHidSource, _identityResolver, _mappingEngine, _previewSink, _previewEngine.Metrics);
+    }
+
+    private void SetOperationalMode(OperationalMode mode) =>
+        Volatile.Write(ref _operationalMode, (int)mode);
 
     private async Task RemoveAllRealVirtualsInternalAsync(CancellationToken cancellationToken)
     {

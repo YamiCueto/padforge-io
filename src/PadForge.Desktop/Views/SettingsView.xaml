@@ -29,6 +29,14 @@
         </StackPanel>
       </Border>
 
+      <Border Style="{StaticResource CardStyle}" Margin="0,0,0,14">
+        <StackPanel>
+          <TextBlock Text="Segundo plano y bandeja del sistema" Style="{StaticResource SectionTitleStyle}" Margin="0,0,0,6" />
+          <CheckBox Content="Minimizar PADFORGE a la bandeja del sistema" IsChecked="{Binding MinimizeToTray, Mode=TwoWay}" Foreground="{StaticResource TextPrimaryBrush}" FontSize="13" />
+          <TextBlock Text="No configura inicio automático con Windows. Al salir se restauran los dispositivos." Style="{StaticResource CaptionTextStyle}" Margin="0,6,0,0" />
+        </StackPanel>
+      </Border>
+
       <Border Style="{StaticResource CardStyle}">
         <StackPanel>
           <TextBlock Text="Almacenamiento local" Style="{StaticResource SectionTitleStyle}" Margin="0,0,0,6" />

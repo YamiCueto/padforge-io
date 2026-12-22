@@ -1,3 +1,4 @@
+using PadForge.Application.Services;
 using PadForge.Domain;
 using PadForge.Infrastructure.Windows;
 
@@ -55,7 +56,7 @@ public sealed class VirtualLabService
 
             return ids.Count == 0
                 ? "ViGEmBus experimental: no hay mandos virtuales creados."
-                : $"Test sintético emitido a {ids.Count} mando(s) virtual(es).";
+                : $"Test sintético emitido a {SpanishText.FormatVirtualControllers(ids.Count)}.";
         }
         catch (Exception ex)
         {

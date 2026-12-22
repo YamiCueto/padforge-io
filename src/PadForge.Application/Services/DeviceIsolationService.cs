@@ -1,0 +1,326 @@
+using PadForge.Application.Contracts;
+using PadForge.Application.Models;
+using PadForge.Domain;
+
+namespace PadForge.Application.Services;
+
+public sealed class DeviceIsolationService : IDeviceIsolation
+{
+    private readonly IHidHideAdapter _adapter;
+    private readonly IIsolationRecoveryStore _recoveryStore;
+    private readonly IsolationRecoveryService _recoveryService;
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private IsolationRecoveryRecord? _activeRecord;
+
+    public DeviceIsolationService(
+        IHidHideAdapter adapter,
+        IIsolationRecoveryStore recoveryStore,
+        IsolationRecoveryService recoveryService)
+    {
+        _adapter = adapter;
+        _recoveryStore = recoveryStore;
+        _recoveryService = recoveryService;
+    }
+
+    public IsolationRecoveryRecord? ActiveRecord => _activeRecord;
+
+    public IReadOnlyList<IsolationOperationLogEntry> RecentLogs => _adapter.RecentLogs;
+
+    public HidHideInstallationInfo DetectInstallation() => _adapter.DetectInstallation();
+
+    public Task<IsolationRecoveryRecord?> GetPendingRecoveryAsync(CancellationToken cancellationToken) =>
+        _recoveryService.GetPendingRecordAsync(cancellationToken);
+
+    public Task<IsolationSessionOutcome> RecoverPendingAsync(CancellationToken cancellationToken) =>
+        _recoveryService.RecoverPendingAsync(cancellationToken);
+
+    public async Task<bool> IsIsolatedAsync(DeviceIdentity identity, CancellationToken cancellationToken)
+    {
+        if (!identity.IsEligibleForCapture)
+        {
+            return false;
+        }
+
+        var state = await _adapter.GetStateAsync(cancellationToken).ConfigureAwait(false);
+        return state.IsCloakingEnabled
+            && !state.IsInverseCloakEnabled
+            && state.HiddenDeviceInstancePaths.Any(p => MatchesIdentity(p, identity));
+    }
+
+    public async Task<IsolationResult> IsolateAsync(DeviceIdentity identity, CancellationToken cancellationToken)
+    {
+        var outcome = await BeginSessionAsync(
+            [identity],
+            Environment.ProcessPath ?? string.Empty,
+            [],
+            cancellationToken).ConfigureAwait(false);
+        return new IsolationResult(outcome.Succeeded, outcome.Message);
+    }
+
+    public async Task ReleaseAsync(DeviceIdentity identity, CancellationToken cancellationToken)
+    {
+        await ReleaseAllAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task ReleaseAllAsync(CancellationToken cancellationToken)
+    {
+        await EndSessionAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<IsolationSessionOutcome> BeginSessionAsync(
+        IReadOnlyList<DeviceIdentity> selectedPhysicalIdentities,
+        string padForgeExecutablePath,
+        IReadOnlyList<string> ownedVirtualIds,
+        CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var install = _adapter.DetectInstallation();
+            if (!install.IsInstalled)
+            {
+                return new IsolationSessionOutcome(false, false, install.Reason, null);
+            }
+
+            if (string.IsNullOrWhiteSpace(padForgeExecutablePath) || !padForgeExecutablePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                return new IsolationSessionOutcome(false, false, "Ruta ejecutable de PADFORGE no válida para autorización en HidHide.", null);
+            }
+
+            if (selectedPhysicalIdentities.Count == 0)
+            {
+                return new IsolationSessionOutcome(false, false, "No hay mandos físicos seleccionados para aislar.", null);
+            }
+
+            foreach (var id in selectedPhysicalIdentities)
+            {
+                if (id.Origin != DeviceOrigin.Physical || !id.IsEligibleForCapture)
+                {
+                    return new IsolationSessionOutcome(false, false, $"Bloqueado: '{id.InstanceId}' no es un dispositivo físico verificable.", null);
+                }
+
+                if (ownedVirtualIds.Any(v => v.Contains(id.PersistentKey, StringComparison.OrdinalIgnoreCase)
+                    || v.Contains(id.InstanceId, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return new IsolationSessionOutcome(false, false, $"Bloqueado: intento de ocultar un mando virtual propio ('{id.InstanceId}').", null);
+                }
+            }
+
+            var originalState = await _adapter.GetStateAsync(cancellationToken).ConfigureAwait(false);
+            if (originalState.IsInverseCloakEnabled)
+            {
+                return new IsolationSessionOutcome(
+                    false,
+                    false,
+                    "HidHide tiene activado el modo de ocultamiento inverso (--inv-on), incompatible con Modo Juego. Desactívalo manualmente primero.",
+                    originalState);
+            }
+
+            var gamingDevices = await _adapter.ListGamingDevicesAsync(cancellationToken).ConfigureAwait(false);
+            var targetsToHide = ResolveExactTargets(selectedPhysicalIdentities, gamingDevices, ownedVirtualIds);
+            if (targetsToHide.Count == 0)
+            {
+                return new IsolationSessionOutcome(
+                    false,
+                    false,
+                    "No se encontraron instancias HID activas elegibles en HidHide para los mandos seleccionados.",
+                    originalState);
+            }
+
+            var addedApps = new List<string>();
+            var addedDevices = new List<string>();
+            var willEnableCloak = !originalState.IsCloakingEnabled;
+
+            if (!originalState.AllowedApplications.Contains(padForgeExecutablePath, StringComparer.OrdinalIgnoreCase))
+            {
+                addedApps.Add(padForgeExecutablePath);
+            }
+
+            foreach (var path in targetsToHide)
+            {
+                if (!originalState.HiddenDeviceInstancePaths.Contains(path, StringComparer.OrdinalIgnoreCase))
+                {
+                    addedDevices.Add(path);
+                }
+            }
+
+            var record = new IsolationRecoveryRecord(
+                Guid.NewGuid().ToString("N"),
+                DateTimeOffset.UtcNow,
+                Environment.ProcessId,
+                originalState,
+                addedApps,
+                addedDevices,
+                ownedVirtualIds.ToArray(),
+                willEnableCloak,
+                false);
+
+            await _recoveryStore.SaveAsync(record, cancellationToken).ConfigureAwait(false);
+            _activeRecord = record;
+
+            try
+            {
+                foreach (var app in addedApps)
+                {
+                    await _adapter.RegisterApplicationAsync(app, cancellationToken).ConfigureAwait(false);
+                }
+
+                foreach (var device in addedDevices)
+                {
+                    await _adapter.HideDeviceAsync(device, cancellationToken).ConfigureAwait(false);
+                }
+
+                if (willEnableCloak)
+                {
+                    await _adapter.SetCloakingEnabledAsync(true, cancellationToken).ConfigureAwait(false);
+                }
+
+                var verified = await _adapter.GetStateAsync(cancellationToken).ConfigureAwait(false);
+                if (!verified.IsCloakingEnabled || verified.IsInverseCloakEnabled)
+                {
+                    throw new InvalidOperationException("HidHide no confirmó el estado de ocultamiento esperado.");
+                }
+
+                if (!verified.AllowedApplications.Contains(padForgeExecutablePath, StringComparer.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException("HidHide no confirmó la autorización del ejecutable de PADFORGE.");
+                }
+
+                foreach (var path in targetsToHide)
+                {
+                    if (!verified.HiddenDeviceInstancePaths.Contains(path, StringComparer.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidOperationException($"HidHide no confirmó el ocultamiento de '{path}'.");
+                    }
+                }
+
+                return new IsolationSessionOutcome(
+                    true,
+                    false,
+                    $"Aislamiento verificado para {SpanishText.FormatDevices(targetsToHide.Count)}.",
+                    verified);
+            }
+            catch (Exception ex)
+            {
+                var rollback = await _recoveryService.RestoreRecordAsync(record, CancellationToken.None).ConfigureAwait(false);
+                _activeRecord = rollback.Succeeded ? null : record;
+                return new IsolationSessionOutcome(
+                    false,
+                    !rollback.Succeeded,
+                    rollback.Succeeded
+                        ? $"Fallo al activar aislamiento (rollback aplicado): {ex.Message}"
+                        : $"Fallo al activar aislamiento y rollback incompleto: {ex.Message} | {rollback.Message}",
+                    rollback.VerifiedState);
+            }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<IsolationSessionOutcome> EndSessionAsync(CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var record = _activeRecord ?? await _recoveryStore.LoadAsync(cancellationToken).ConfigureAwait(false);
+            if (record is null)
+            {
+                return new IsolationSessionOutcome(true, false, "Sin sesión de aislamiento activa.", null);
+            }
+
+            var outcome = await _recoveryService.RestoreRecordAsync(record, cancellationToken).ConfigureAwait(false);
+            if (outcome.Succeeded)
+            {
+                _activeRecord = null;
+            }
+
+            return outcome;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private static List<string> ResolveExactTargets(
+        IReadOnlyList<DeviceIdentity> identities,
+        IReadOnlyList<IsolationGamingDevice> gamingDevices,
+        IReadOnlyList<string> ownedVirtualIds)
+    {
+        var result = new List<string>();
+
+        foreach (var identity in identities)
+        {
+            foreach (var gd in gamingDevices)
+            {
+                if (!gd.Present || !gd.GamingDevice)
+                {
+                    continue;
+                }
+
+                if (IsForbiddenTarget(gd, ownedVirtualIds))
+                {
+                    continue;
+                }
+
+                if (!MatchesGamingDevice(gd, identity))
+                {
+                    continue;
+                }
+
+                if (!string.IsNullOrWhiteSpace(gd.DeviceInstancePath)
+                    && !result.Contains(gd.DeviceInstancePath, StringComparer.OrdinalIgnoreCase))
+                {
+                    result.Add(gd.DeviceInstancePath);
+                }
+
+                if (!string.IsNullOrWhiteSpace(gd.BaseContainerDeviceInstancePath)
+                    && gd.BaseContainerDeviceInstancePath.StartsWith("USB\\", StringComparison.OrdinalIgnoreCase)
+                    && !result.Contains(gd.BaseContainerDeviceInstancePath, StringComparer.OrdinalIgnoreCase))
+                {
+                    result.Add(gd.BaseContainerDeviceInstancePath);
+                }
+            }
+        }
+
+        return result;
+    }
+
+    private static bool IsForbiddenTarget(IsolationGamingDevice device, IReadOnlyList<string> ownedVirtualIds)
+    {
+        var inst = device.DeviceInstancePath;
+        var basePath = device.BaseContainerDeviceInstancePath;
+
+        if (string.IsNullOrWhiteSpace(inst))
+        {
+            return true;
+        }
+
+        if (device.Usage.Contains("Keyboard", StringComparison.OrdinalIgnoreCase)
+            || device.Usage.Contains("Mouse", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (basePath.StartsWith("ROOT\\SYSTEM\\", StringComparison.OrdinalIgnoreCase)
+            || basePath.StartsWith("ROOT\\USB\\", StringComparison.OrdinalIgnoreCase)
+            || basePath.StartsWith("VHF\\", StringComparison.OrdinalIgnoreCase)
+            || basePath.Contains("ROOT_HUB", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return ownedVirtualIds.Any(v =>
+            v.Contains(inst, StringComparison.OrdinalIgnoreCase)
+            || (!string.IsNullOrWhiteSpace(basePath) && v.Contains(basePath, StringComparison.OrdinalIgnoreCase)));
+    }
+
+    private static bool MatchesGamingDevice(IsolationGamingDevice gd, DeviceIdentity identity) =>
+        string.Equals(gd.BaseContainerDeviceInstancePath, identity.InstanceId, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(gd.DeviceInstancePath, identity.InstanceId, StringComparison.OrdinalIgnoreCase);
+
+    private static bool MatchesIdentity(string instancePath, DeviceIdentity identity) =>
+        string.Equals(instancePath, identity.InstanceId, StringComparison.OrdinalIgnoreCase);
+}

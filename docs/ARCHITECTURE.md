@@ -50,7 +50,9 @@ flowchart TB
 - **`RemappingEngineService`** ejecuta el bucle de procesamiento en segundo plano (`TaskCreationOptions.LongRunning`), completamente independiente del `DispatcherTimer` de WPF, y publica snapshots inmutables mediante `SnapshotPublisher`.
 - **`RemappingCoordinator`** aplica neutralización transaccional con reintentos acotados (`MaxNeutralizeRetries = 3`), serialización con `SemaphoreSlim`, manejo explícito de `CaptureReadStatus` (`Valid`, `Idle`, `TransientError`, `PersistentError`, `Disconnected`, `Recovered`) y exclusión de virtuales propios (`RegisterOwnedVirtualDevice`).
 - **`GameInputV4PhysicalCaptureSource`** utiliza `RegisterReadingCallback` (`vtbl[7]`) de `GameInput v4` con cola acotada por dispositivo (`256` eventos) para preservar el orden temporal de pulsaciones rápidas.
-- **`CaptureSessionService`** coordina el modo vista previa y el enrutamiento real experimental (`GameInput v4 → PnP → RemappingCoordinator → ViGEmVirtualGamepadSink`) asegurando un único consumidor activo y parada de emergencia idempotente.
-- La selección definitiva del backend virtual (`ViGEmBus` vs `VIIPER`) y el aislamiento físico (`HidHide`) siguen pendientes hasta aprobar los Gates A–E.
+- **`CaptureSessionService`** coordina el modo vista previa, el enrutamiento real experimental (`GameInput v4 → PnP → RemappingCoordinator → ViGEmVirtualGamepadSink`) y el **Modo Juego** con aislamiento selectivo HidHide (`DeviceIsolationService`), exponiendo `OperationalMode` como única fuente de verdad del estado visible.
+- **`HidHideCliAdapter` + `IsolationRecoveryService` + `JsonIsolationRecoveryStore`** encapsulan la CLI oficial en `PadForge.Infrastructure` (`ArgumentList`, sin shell, `stdin` cerrado, timeout y recuperación transaccional).
+- **`tools/PadForge.IsolationProbe/`** verifica desde un proceso externo no autorizado la visibilidad real de mandos físicos vs virtuales.
+- La selección definitiva del backend virtual (`ViGEmBus` vs `VIIPER`) y la validación en eFootball siguen pendientes hasta completar los Gates A–E.
 
-Ver también [`ADR-005`](adr/ADR-005-ENGINE-LIFECYCLE.md), [`ADR-006`](adr/ADR-006-REAL-ROUTING.md) y [`GATE_C_ROUTING_AND_ISOLATION.md`](reviews/GATE_C_ROUTING_AND_ISOLATION.md).
+Ver también [`ADR-005`](adr/ADR-005-ENGINE-LIFECYCLE.md), [`ADR-006`](adr/ADR-006-REAL-ROUTING.md), [`ADR-007`](adr/ADR-007-DEVICE-ISOLATION.md) y [`GATE_C_ROUTING_AND_ISOLATION.md`](reviews/GATE_C_ROUTING_AND_ISOLATION.md).

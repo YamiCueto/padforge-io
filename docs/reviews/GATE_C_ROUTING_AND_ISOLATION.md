@@ -33,7 +33,7 @@ No se instaló ningún controlador ni se modificaron filtros USB, servicios ni r
 
 | Componente / Alternativa | Estado detectado en host | Evaluación para Sprint 4.1 |
 | --- | --- | --- |
-| **`HidHide`** (`C:\Program Files\Nefarius Software Solutions\HidHide\x64\HidHideCLI.exe`, servicio `HidHide`, PnP `HIDHIDE`) | **No instalado** (`False`) | Opción principal recomendada para ocultar los dos mandos físicos frente a juegos Xbox/eFootball permitiendo que solo `PadForge.Desktop.exe` los lea (whitelist por proceso). Requiere instalación manual aprobada por el propietario. |
+| **`HidHide`** (`C:\Program Files\Nefarius Software Solutions\HidHide\x64\HidHideCLI.exe`, servicio `HidHide`, PnP `ROOT\SYSTEM\0005`) | **Instalado en Sprint 4.1** (`CLI 1.5.230.0`, `HidHide.sys 1.4.181.0`, firmas `Valid`, servicio `Running`, `--cloak-off`, `--inv-off`) | Integrado vía `HidHideCliAdapter` + recuperación transaccional (`ADR-007`). **No activado automáticamente.** Pendiente prueba interactiva real con `PadForge.IsolationProbe` y confirmación de lectura `GameInput` bajo aislamiento. |
 | **`ViGEmBus`** (`ROOT\SYSTEM\0002`) | Instalado (`1.21.442.0`, `Running / System`) | Solo emulación virtual; **no** oculta dispositivos físicos. |
 | **`usbip2_ude` / `usbipne_ude`** (`ROOT\USB\0001`, `ROOT\USB\0000`) | Presentes (sin validar para este flujo) | Emulación USB/IP alternativa (VIIPER); **no** provee ocultamiento de mandos físicos por proceso. |
 | **`xdc06hidd` / `sdvhid` / `logi_joy_bus_enum`** | Presentes (`ROOT\SYSTEM\0004`, `0003`, `0001`) | Drivers de terceros ya presentes; **no modificar ni reutilizar**. |

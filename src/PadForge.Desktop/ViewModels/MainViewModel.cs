@@ -46,6 +46,13 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private ProfileItemViewModel? _realRouteProfile2;
     private int _realRouteCount = 1;
     private string _emergencyHotkeyText = "Ctrl+Shift+F12";
+    private string _globalEmergencyHotkeyText = "Ctrl+Alt+Shift+F10";
+    private string _globalHotkeyStatus = "Atajo global pendiente de registro.";
+    private string _hidHideStatusText = "HidHide: comprobando...";
+    private string _isolationRecoveryStatus = "Sin recuperaciones pendientes.";
+    private bool _hasPendingRecovery;
+    private bool _useHidHideIsolation = true;
+    private bool _minimizeToTray;
     private string _realRoutingStatus = "Inactivo (inicio seguro: sin dispositivos virtuales creados)";
     private string _realRoute1Summary = "Ruta 1: sin iniciar";
     private string _realRoute2Summary = "Ruta 2: sin iniciar";
@@ -77,7 +84,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         ViGEmVirtualGamepadSink experimentalViGEmSink,
         XInputDiagnosticProbe xinputProbe,
         JsonProfileStore profileStore,
-        IDevicePreferencesStore preferencesStore)
+        IDevicePreferencesStore preferencesStore,
+        DeviceIsolationService isolationService)
     {
         _session = new CaptureSessionService(
             simulatedSource,
@@ -87,7 +95,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             mappingEngine,
             virtualSink,
             experimentalViGEmSink,
-            xinputProbe);
+            xinputProbe,
+            isolationService);
         _virtualLab = new VirtualLabService(experimentalViGEmSink);
         _profileStore = profileStore;
         _preferencesStore = preferencesStore;
@@ -193,6 +202,22 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         EmergencyStopCommand = new RelayCommand(() => _ = EmergencyStopAsync());
         NeutralizeRealVirtualsCommand = new RelayCommand(() => _ = NeutralizeExperimentalVirtualsAsync());
         RemoveRealVirtualsCommand = new RelayCommand(() => _ = RemoveAllRealVirtualsAsync());
+        ActivateGameModeCommand = new RelayCommand(() => _ = ActivateGameModeAsync());
+        DeactivateGameModeCommand = new RelayCommand(() => _ = StopRealRoutingAsync());
+        ToggleGameModeCommand = new RelayCommand(() =>
+        {
+            if (IsGameModeActive)
+            {
+                _ = StopRealRoutingAsync();
+            }
+            else
+            {
+                _ = ActivateGameModeAsync();
+            }
+        });
+        RefreshHidHideCommand = new RelayCommand(RefreshHidHideStatus);
+        RecoverIsolationCommand = new RelayCommand(() => _ = RecoverPendingIsolationAsync());
+        ApplyGlobalHotkeyCommand = new RelayCommand(() => GlobalHotkeyRegistrationRequested?.Invoke(_globalEmergencyHotkeyText));
 
         UndoCommand = new RelayCommand(UndoEdit, () => CanUndo);
         RedoCommand = new RelayCommand(RedoEdit, () => CanRedo);
@@ -288,6 +313,22 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public RelayCommand NeutralizeRealVirtualsCommand { get; }
 
     public RelayCommand RemoveRealVirtualsCommand { get; }
+
+    public RelayCommand ActivateGameModeCommand { get; }
+
+    public RelayCommand DeactivateGameModeCommand { get; }
+
+    public RelayCommand ToggleGameModeCommand { get; }
+
+    public RelayCommand RefreshHidHideCommand { get; }
+
+    public RelayCommand RecoverIsolationCommand { get; }
+
+    public RelayCommand ApplyGlobalHotkeyCommand { get; }
+
+    public event Action<string>? GlobalHotkeyRegistrationRequested;
+
+    public event Action? OperationalStatusChanged;
 
     public RelayCommand UndoCommand { get; }
 
@@ -750,6 +791,89 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         private set => SetProperty(ref _engineMetricsSummary, value);
     }
 
+    public OperationalMode CurrentOperationalMode => _session.CurrentOperationalMode;
+
+    public OperationalStatusInfo CurrentOperationalStatus => _session.CurrentOperationalStatus;
+
+    public string OperationalTitle => _session.CurrentOperationalStatus.Title;
+
+    public string OperationalDescription => _session.CurrentOperationalStatus.Description;
+
+    public OperationalTone OperationalTone => _session.CurrentOperationalStatus.Tone;
+
+    public bool IsGameModeActive => _session.IsGameModeActive;
+
+    public bool IsNotGameModeActive => !_session.IsGameModeActive;
+
+    public bool UseHidHideIsolation
+    {
+        get => _useHidHideIsolation;
+        set
+        {
+            if (SetProperty(ref _useHidHideIsolation, value))
+            {
+                OnPropertyChanged(nameof(GameModeSummaryText));
+            }
+        }
+    }
+
+    public bool MinimizeToTray
+    {
+        get => _minimizeToTray;
+        set => SetProperty(ref _minimizeToTray, value);
+    }
+
+    public string GlobalEmergencyHotkeyText
+    {
+        get => _globalEmergencyHotkeyText;
+        set => SetProperty(ref _globalEmergencyHotkeyText, value);
+    }
+
+    public string GlobalHotkeyStatus
+    {
+        get => _globalHotkeyStatus;
+        set => SetProperty(ref _globalHotkeyStatus, value);
+    }
+
+    public string HidHideStatusText
+    {
+        get => _hidHideStatusText;
+        private set => SetProperty(ref _hidHideStatusText, value);
+    }
+
+    public string IsolationRecoveryStatus
+    {
+        get => _isolationRecoveryStatus;
+        private set => SetProperty(ref _isolationRecoveryStatus, value);
+    }
+
+    public bool HasPendingRecovery
+    {
+        get => _hasPendingRecovery;
+        private set => SetProperty(ref _hasPendingRecovery, value);
+    }
+
+    public string GameModeSummaryText
+    {
+        get
+        {
+            var r1 = RealRouteController1 is null
+                ? "Mando 1 → Sin seleccionar"
+                : $"{RealRouteController1.CustomName} → {RealRouteProfile1?.Name ?? "Predeterminado"}";
+            var r2 = RealRouteCount == 2
+                ? (RealRouteController2 is null
+                    ? "\nMando 2 → Sin seleccionar"
+                    : $"\nMando 2 → {RealRouteController2.CustomName} · {RealRouteProfile2?.Name ?? "Predeterminado"}")
+                : string.Empty;
+            var iso = _useHidHideIsolation
+                ? (_session.Isolation.DetectInstallation().IsInstalled ? "HidHide detectado (se verificará al activar)" : "HidHide no disponible")
+                : "Sin aislamiento (solo experimental)";
+            return $"{r1}{r2}\nSalida → Xbox 360 virtual ({SpanishText.FormatRoutes(RealRouteCount)})\nAislamiento → {iso}";
+        }
+    }
+
+    public string ActiveRoutesBadgeText => SpanishText.FormatRoutes(RealRouteCount);
+
     public string PhysicalIsolationWarning =>
         "Los mandos físicos y virtuales pueden ser visibles simultáneamente para otras aplicaciones.";
 
@@ -850,7 +974,15 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             ?? SelectedProfile;
         RealRouteProfile2 ??= SelectedProfile;
 
+        RefreshHidHideStatus();
+        var pending = await _session.GetPendingIsolationRecoveryAsync();
+        HasPendingRecovery = pending is not null;
+        IsolationRecoveryStatus = pending is null
+            ? "Sin sesiones de aislamiento interrumpidas."
+            : $"Sesión interrumpida detectada ({pending.SessionId}). Usa Recuperar aislamiento antes de activar Modo Juego.";
+
         await _session.StartPreviewEngineAsync();
+        NotifyOperationalStatusChanged();
         _timer.Start();
         RefreshUiFromSnapshot();
     }
@@ -975,6 +1107,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(IsRealRoutingActive));
 
         UpdateRouteSummaries();
+        NotifyOperationalStatusChanged();
+        OnPropertyChanged(nameof(GameModeSummaryText));
+        OnPropertyChanged(nameof(ActiveRoutesBadgeText));
         RejectedSummary = $"Nodos rechazados (fail-closed): {rejectedCount}";
         SampleCount++;
         OnPropertyChanged(nameof(NeutralizeCount));
@@ -1629,7 +1764,53 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         return requiredKey != Key.None && actualKey == requiredKey && modifiers == requiredMods;
     }
 
-    private async Task StartRealRoutingAsync()
+    private void RefreshHidHideStatus()
+    {
+        var info = _session.Isolation.DetectInstallation();
+        HidHideStatusText = info.IsInstalled
+            ? $"HidHide disponible · CLI {info.CliVersion} (firma={(info.IsCliSignatureValid ? "válida" : "verificar")}) · Driver {info.DriverVersion} · Servicio {info.ServiceStatus}"
+            : info.Reason;
+        OnPropertyChanged(nameof(GameModeSummaryText));
+    }
+
+    private async Task RecoverPendingIsolationAsync()
+    {
+        var outcome = await _session.RecoverPendingIsolationAsync();
+        HasPendingRecovery = outcome.RequiresRecovery;
+        IsolationRecoveryStatus = outcome.Message;
+        StatusMessage = outcome.Message;
+        NotifyOperationalStatusChanged();
+        RefreshHidHideStatus();
+    }
+
+    private async Task ActivateGameModeAsync()
+    {
+        if (HasPendingRecovery)
+        {
+            StatusMessage = "Recupera primero la sesión interrumpida de HidHide desde Diagnóstico.";
+            return;
+        }
+
+        if (!_useHidHideIsolation)
+        {
+            await StartRealRoutingAsync();
+            return;
+        }
+
+        var routes = BuildSelectedRoutes();
+        var (success, message) = await _session.ActivateGameModeAsync(routes, useHidHideIsolation: true);
+        RealRoutingStatus = message;
+        StatusMessage = message;
+        if (success)
+        {
+            ActiveMode = CaptureMode.GameInputV4;
+        }
+
+        NotifyOperationalStatusChanged();
+        RefreshLifecycleLog();
+    }
+
+    private List<(string PersistentKey, MappingProfile Profile)> BuildSelectedRoutes()
     {
         var routes = new List<(string PersistentKey, MappingProfile Profile)>();
         if (RealRouteController1 is not null && RealRouteProfile1 is not null)
@@ -1642,34 +1823,53 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             routes.Add((RealRouteController2.PersistentKey, RealRouteProfile2.Profile));
         }
 
+        return routes;
+    }
+
+    private void NotifyOperationalStatusChanged()
+    {
+        OnPropertyChanged(nameof(CurrentOperationalMode));
+        OnPropertyChanged(nameof(CurrentOperationalStatus));
+        OnPropertyChanged(nameof(OperationalTitle));
+        OnPropertyChanged(nameof(OperationalDescription));
+        OnPropertyChanged(nameof(OperationalTone));
+        OnPropertyChanged(nameof(IsGameModeActive));
+        OnPropertyChanged(nameof(IsNotGameModeActive));
+        OnPropertyChanged(nameof(IsRealRoutingActive));
+        OperationalStatusChanged?.Invoke();
+    }
+
+    private async Task StartRealRoutingAsync()
+    {
+        var routes = BuildSelectedRoutes();
         var (success, message) = await _session.StartRealRoutingAsync(routes);
         RealRoutingStatus = message;
         StatusMessage = message;
-        OnPropertyChanged(nameof(IsRealRoutingActive));
         if (success)
         {
             ActiveMode = CaptureMode.GameInputV4;
         }
 
+        NotifyOperationalStatusChanged();
         RefreshLifecycleLog();
     }
 
     private async Task StopRealRoutingAsync()
     {
         await _session.StopRealRoutingAsync();
-        RealRoutingStatus = "Enrutamiento real detenido. Dispositivos virtuales eliminados.";
+        RealRoutingStatus = "Enrutamiento detenido. Dispositivos virtuales eliminados y configuración de aislamiento verificada.";
         StatusMessage = RealRoutingStatus;
-        OnPropertyChanged(nameof(IsRealRoutingActive));
+        NotifyOperationalStatusChanged();
         RefreshLifecycleLog();
     }
 
     private async Task EmergencyStopAsync()
     {
         await _session.EmergencyStopAsync();
-        RealRoutingStatus = $"PARADA DE EMERGENCIA ejecutada ({_emergencyHotkeyText}). Todas las salidas neutralizadas y virtuales eliminados.";
+        RealRoutingStatus = $"PARADA DE EMERGENCIA ejecutada ({_globalEmergencyHotkeyText} / {_emergencyHotkeyText}). Salidas neutralizadas y virtuales eliminados.";
         VirtualLabStatus = "ViGEmBus experimental: detenido por emergencia (0 activos).";
         StatusMessage = RealRoutingStatus;
-        OnPropertyChanged(nameof(IsRealRoutingActive));
+        NotifyOperationalStatusChanged();
         RefreshLifecycleLog();
     }
 

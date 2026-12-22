@@ -44,11 +44,38 @@
         <Border Style="{StaticResource CardStyle}" Margin="10,0,0,0">
           <StackPanel>
             <TextBlock Text="Estado de salida" Style="{StaticResource CaptionTextStyle}" />
-            <TextBlock Text="Vista previa" FontSize="22" FontWeight="Bold" Foreground="#FCD34D" Margin="0,6,0,2" />
-            <TextBlock Text="Sin envío activo a juegos." Style="{StaticResource CaptionTextStyle}" />
+            <TextBlock Text="{Binding OperationalTitle}" FontSize="17" FontWeight="Bold" Foreground="{StaticResource AccentHoverBrush}" Margin="0,6,0,2" TextWrapping="Wrap" />
+            <TextBlock Text="{Binding OperationalDescription}" Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" />
           </StackPanel>
         </Border>
       </UniformGrid>
+
+      <Border Style="{StaticResource CardStyle}" BorderBrush="{StaticResource AccentBrush}" Margin="0,0,0,14">
+        <Grid>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="Auto" />
+          </Grid.ColumnDefinitions>
+          <StackPanel Grid.Column="0" Margin="0,0,16,0">
+            <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
+              <TextBlock Text="MODO JUEGO" FontSize="13" FontWeight="Bold" Foreground="{StaticResource AccentHoverBrush}" Margin="0,0,10,0" />
+              <Border Style="{StaticResource BadgeBorderStyle}" Background="{StaticResource SuccessSoftBrush}" Visibility="{Binding IsGameModeActive, Converter={StaticResource BoolToVis}}" Padding="8,2">
+                <TextBlock Text="{Binding ActiveRoutesBadgeText}" FontSize="10.5" FontWeight="SemiBold" Foreground="#86EFAC" />
+              </Border>
+            </StackPanel>
+            <TextBlock Text="{Binding GameModeSummaryText}" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap" />
+            <CheckBox Content="Aislar mandos físicos con HidHide" IsChecked="{Binding UseHidHideIsolation, Mode=TwoWay}" Foreground="{StaticResource TextPrimaryBrush}" FontSize="12" Margin="0,8,0,0" />
+            <TextBlock FontSize="11" Foreground="{StaticResource TextMutedBrush}" Margin="0,4,0,0">
+              <Run Text="Atajo global de emergencia: " />
+              <Run Text="{Binding GlobalEmergencyHotkeyText, Mode=OneWay}" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" />
+            </TextBlock>
+          </StackPanel>
+          <StackPanel Grid.Column="1" VerticalAlignment="Center">
+            <Button Style="{StaticResource PrimaryButtonStyle}" Content="ACTIVAR MODO JUEGO" Visibility="{Binding IsNotGameModeActive, Converter={StaticResource BoolToVis}}" Command="{Binding ActivateGameModeCommand}" Padding="20,11" />
+            <Button Style="{StaticResource DangerButtonStyle}" Content="Desactivar modo juego" Visibility="{Binding IsGameModeActive, Converter={StaticResource BoolToVis}}" Command="{Binding DeactivateGameModeCommand}" Padding="20,11" />
+          </StackPanel>
+        </Grid>
+      </Border>
 
       <TextBlock Text="Tus mandos" Style="{StaticResource SectionTitleStyle}" Margin="0,0,0,12" />
       <ItemsControl ItemsSource="{Binding Controllers}">

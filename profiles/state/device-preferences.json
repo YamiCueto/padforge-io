@@ -3,7 +3,7 @@
     "persistentKey": "loc:PCIROOT(80)#PCI(1400)#USBROOT(0)#USB(2)",
     "customName": "Mando 1",
     "visualLayout": "SwitchPro",
-    "assignedProfileId": "predeterminado"
+    "assignedProfileId": "efootball-personalizado"
   },
   {
     "persistentKey": "loc:PCIROOT(80)#PCI(1400)#USBROOT(0)#USB(7)",

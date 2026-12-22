@@ -1,7 +1,6 @@
 using System.IO;
 using System.Windows;
 using PadForge.Application.Services;
-using PadForge.Desktop.Services;
 using PadForge.Desktop.ViewModels;
 using PadForge.Infrastructure.Identity;
 using PadForge.Infrastructure.Persistence;
@@ -32,6 +31,11 @@ public partial class App : System.Windows.Application
         var xinputProbe = new XInputDiagnosticProbe();
         var profileStore = new JsonProfileStore(profilesDir);
         var preferencesStore = new JsonDevicePreferencesStore(preferencesPath);
+        var hidHideDetector = new HidHideInstallationDetector();
+        var hidHideAdapter = new HidHideCliAdapter(hidHideDetector);
+        var recoveryStore = new JsonIsolationRecoveryStore();
+        var recoveryService = new IsolationRecoveryService(hidHideAdapter, recoveryStore);
+        var isolationService = new DeviceIsolationService(hidHideAdapter, recoveryStore, recoveryService);
 
         _mainViewModel = new MainViewModel(
             simulatedSource,
@@ -43,7 +47,8 @@ public partial class App : System.Windows.Application
             experimentalViGEmSink,
             xinputProbe,
             profileStore,
-            preferencesStore);
+            preferencesStore,
+            isolationService);
 
         var mainWindow = new MainWindow
         {

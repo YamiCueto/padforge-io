@@ -47,6 +47,32 @@
         </StackPanel>
       </Border>
 
+      <Border Style="{StaticResource CardStyle}" BorderBrush="{StaticResource BorderStrongBrush}" Margin="0,0,0,14">
+        <StackPanel>
+          <Grid Margin="0,0,0,6">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="*" />
+              <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock Grid.Column="0" Text="Aislamiento HidHide y atajo global" Style="{StaticResource SectionTitleStyle}" />
+            <Button Grid.Column="1" Style="{StaticResource SecondaryButtonStyle}" Content="Actualizar estado" Padding="12,5" Command="{Binding RefreshHidHideCommand}" />
+          </Grid>
+          <TextBlock Text="{Binding HidHideStatusText}" FontFamily="{StaticResource MonoFont}" FontSize="11.5" Foreground="{StaticResource TextPrimaryBrush}" TextWrapping="Wrap" />
+          <TextBlock Text="{Binding IsolationRecoveryStatus}" FontFamily="{StaticResource MonoFont}" FontSize="11" Foreground="#FCD34D" TextWrapping="Wrap" Margin="0,4,0,6" />
+          <Button Style="{StaticResource DangerButtonStyle}" Content="Recuperar sesión interrumpida" HorizontalAlignment="Left" Visibility="{Binding HasPendingRecovery, Converter={StaticResource BoolToVis}}" Command="{Binding RecoverIsolationCommand}" Margin="0,0,0,8" />
+          <Grid Margin="0,4,0,0">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="220" />
+              <ColumnDefinition Width="Auto" />
+              <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <TextBox Grid.Column="0" Text="{Binding GlobalEmergencyHotkeyText, UpdateSourceTrigger=PropertyChanged}" FontFamily="{StaticResource MonoFont}" FontSize="11.5" Margin="0,0,8,0" />
+            <Button Grid.Column="1" Style="{StaticResource SecondaryButtonStyle}" Content="Registrar atajo global" Padding="12,5" Margin="0,0,10,0" Command="{Binding ApplyGlobalHotkeyCommand}" />
+            <TextBlock Grid.Column="2" Text="{Binding GlobalHotkeyStatus}" FontFamily="{StaticResource MonoFont}" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" TextWrapping="Wrap" />
+          </Grid>
+        </StackPanel>
+      </Border>
+
       <Border Style="{StaticResource CardStyle}" BorderBrush="{StaticResource AccentBrush}" Margin="0,0,0,14">
         <StackPanel>
           <TextBlock Text="ENRUTAMIENTO REAL EXPERIMENTAL" Style="{StaticResource SectionTitleStyle}" Foreground="{StaticResource AccentHoverBrush}" Margin="0,0,0,8" />
