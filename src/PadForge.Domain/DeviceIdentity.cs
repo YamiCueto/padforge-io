@@ -5,7 +5,8 @@ public sealed record DeviceIdentity(
     DeviceIdentityKeyKind KeyKind,
     DeviceOrigin Origin,
     string InstanceId,
-    string DisplayName)
+    string DisplayName,
+    string ContainerId = "")
 {
     public bool IsEligibleForCapture =>
         Origin == DeviceOrigin.Physical

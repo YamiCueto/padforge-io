@@ -55,7 +55,8 @@ public sealed class RemappingCoordinator
                     frame.IsConnected,
                     DeviceProcessingStatus.IgnoredVirtual,
                     null,
-                    frame.TimestampTicks));
+                    frame.TimestampTicks,
+                    frame.Descriptor));
                 continue;
             }
 
@@ -68,7 +69,8 @@ public sealed class RemappingCoordinator
                     frame.IsConnected,
                     DeviceProcessingStatus.IgnoredAmbiguous,
                     null,
-                    frame.TimestampTicks));
+                    frame.TimestampTicks,
+                    frame.Descriptor));
                 continue;
             }
 
@@ -91,7 +93,8 @@ public sealed class RemappingCoordinator
                     _profiles.TryGetValue(identity.PersistentKey, out var disconnectedProfile)
                         ? disconnectedProfile.ProfileId
                         : null,
-                    frame.TimestampTicks));
+                    frame.TimestampTicks,
+                    frame.Descriptor));
                 continue;
             }
 
@@ -112,7 +115,8 @@ public sealed class RemappingCoordinator
                 true,
                 DeviceProcessingStatus.Mapped,
                 activeProfile.ProfileId,
-                frame.TimestampTicks));
+                frame.TimestampTicks,
+                frame.Descriptor));
         }
 
         foreach (var virtualId in _activeVirtualDeviceIds)

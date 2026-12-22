@@ -10,4 +10,7 @@ public sealed record DeviceDescriptor(
     string ProductId,
     string DriverInfPath,
     string BusReportedDescription,
-    int? XInputSlotHint);
+    int? XInputSlotHint,
+    string ContainerId = "",
+    IReadOnlyList<string>? AncestorInstanceIds = null,
+    string DevicePath = "");

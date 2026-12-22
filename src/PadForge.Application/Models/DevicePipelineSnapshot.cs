@@ -9,4 +9,5 @@ public sealed record DevicePipelineSnapshot(
     bool IsConnected,
     DeviceProcessingStatus Status,
     string? ProfileId,
-    long TimestampTicks);
+    long TimestampTicks,
+    DeviceDescriptor? SourceDescriptor = null);

@@ -1,66 +1,102 @@
+using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.Windows.Threading;
+using PadForge.Application.Contracts;
+using PadForge.Application.Models;
 using PadForge.Application.Services;
 using PadForge.Domain;
+using PadForge.Infrastructure.Identity;
 using PadForge.Infrastructure.Simulation;
+using PadForge.Infrastructure.Windows;
 
 namespace PadForge.Desktop.ViewModels;
 
 public sealed class MainViewModel : ObservableObject, IDisposable
 {
-    private readonly SimulatedInputCaptureSource _captureSource;
+    private readonly SimulatedInputCaptureSource _simulatedSource;
+    private readonly DirectHidPhysicalCaptureSource _physicalSource;
+    private readonly PnPDeviceIdentityResolver _identityResolver;
+    private readonly IMappingEngine _mappingEngine;
     private readonly SimulatedVirtualGamepadSink _virtualSink;
-    private readonly RemappingCoordinator _coordinator;
+    private readonly XInputDiagnosticProbe _xinputProbe;
     private readonly DispatcherTimer _timer;
-    private readonly CancellationTokenSource _shutdownCts = new();
+    private readonly CaptureMetricsTracker _loopMetrics = new();
+    private CancellationTokenSource _modeCts = new();
+    private RemappingCoordinator _coordinator;
+    private bool _isPhysicalMode;
     private bool _isRunning = true;
     private bool _remapEnabled = true;
-    private long _sampleCount;
-    private string _modeBanner = "MODO SIMULADO — EMULACIÓN REAL DESHABILITADA";
-    private string _statusMessage = "Simulación activa (2 mandos físicos simulados -> salidas virtuales en memoria)";
-    private string _primaryDeviceKey = string.Empty;
     private bool _isTickInFlight;
+    private long _sampleCount;
+    private long _lastDiagnosticTick;
+    private string _primaryDeviceKey = string.Empty;
+    private string _modeBanner = "MODO SIMULADO — SALIDA VIRTUAL SIMULADA";
+    private string _statusMessage = "Simulación activa (2 mandos físicos simulados -> salidas virtuales en memoria)";
+    private string _telemetrySummary = "Cadencia de ciclo (NO latencia E2E): inicializando...";
+    private string _xinputDiagnostics = "XInput (diagnóstico sin vincular a PnP): pendiente...";
+    private string _rejectedSummary = "Nodos rechazados (fail-closed): 0";
 
     public MainViewModel(
-        SimulatedInputCaptureSource captureSource,
+        SimulatedInputCaptureSource simulatedSource,
+        DirectHidPhysicalCaptureSource physicalSource,
+        PnPDeviceIdentityResolver identityResolver,
+        IMappingEngine mappingEngine,
         SimulatedVirtualGamepadSink virtualSink,
-        RemappingCoordinator coordinator)
+        XInputDiagnosticProbe xinputProbe)
     {
-        _captureSource = captureSource;
+        _simulatedSource = simulatedSource;
+        _physicalSource = physicalSource;
+        _identityResolver = identityResolver;
+        _mappingEngine = mappingEngine;
         _virtualSink = virtualSink;
-        _coordinator = coordinator;
+        _xinputProbe = xinputProbe;
 
-        Controller1 = new GamepadCardViewModel("Simulated Physical Controller 1");
-        Controller2 = new GamepadCardViewModel("Simulated Physical Controller 2");
+        _coordinator = new RemappingCoordinator(_simulatedSource, _identityResolver, _mappingEngine, _virtualSink);
 
+        Controllers = [];
+
+        SelectSimulatedModeCommand = new RelayCommand(() => _ = SwitchModeAsync(usePhysical: false));
+        SelectPhysicalModeCommand = new RelayCommand(() => _ = SwitchModeAsync(usePhysical: true));
         ToggleSimulationCommand = new RelayCommand(ToggleSimulation);
         ToggleRemapCommand = new RelayCommand(ToggleRemap);
+        RescanPnPCommand = new RelayCommand(RescanPnP);
         ToggleDisconnectController1Command = new RelayCommand(() => ToggleDisconnect(0));
         ToggleDisconnectController2Command = new RelayCommand(() => ToggleDisconnect(1));
         NeutralizeAllCommand = new RelayCommand(() => _ = NeutralizeAllAsync());
 
         _timer = new DispatcherTimer
         {
-            Interval = TimeSpan.FromMilliseconds(250)
+            Interval = TimeSpan.FromMilliseconds(33)
         };
-        _timer.Tick += async (_, _) => await StepSimulationAsync();
+        _timer.Tick += async (_, _) => await StepAsync();
         _timer.Start();
 
-        _ = StepSimulationAsync();
+        _ = StepAsync();
     }
 
-    public GamepadCardViewModel Controller1 { get; }
+    public ObservableCollection<GamepadCardViewModel> Controllers { get; }
 
-    public GamepadCardViewModel Controller2 { get; }
+    public RelayCommand SelectSimulatedModeCommand { get; }
+
+    public RelayCommand SelectPhysicalModeCommand { get; }
 
     public RelayCommand ToggleSimulationCommand { get; }
 
     public RelayCommand ToggleRemapCommand { get; }
+
+    public RelayCommand RescanPnPCommand { get; }
 
     public RelayCommand ToggleDisconnectController1Command { get; }
 
     public RelayCommand ToggleDisconnectController2Command { get; }
 
     public RelayCommand NeutralizeAllCommand { get; }
+
+    public bool IsPhysicalMode
+    {
+        get => _isPhysicalMode;
+        private set => SetProperty(ref _isPhysicalMode, value);
+    }
 
     public string ModeBanner
     {
@@ -72,6 +108,24 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     {
         get => _statusMessage;
         private set => SetProperty(ref _statusMessage, value);
+    }
+
+    public string TelemetrySummary
+    {
+        get => _telemetrySummary;
+        private set => SetProperty(ref _telemetrySummary, value);
+    }
+
+    public string XInputDiagnostics
+    {
+        get => _xinputDiagnostics;
+        private set => SetProperty(ref _xinputDiagnostics, value);
+    }
+
+    public string RejectedSummary
+    {
+        get => _rejectedSummary;
+        private set => SetProperty(ref _rejectedSummary, value);
     }
 
     public bool IsRunning
@@ -94,9 +148,49 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     public int NeutralizeCount => _virtualSink.NeutralizeCount;
 
-    public async Task StepSimulationAsync()
+    public async Task SwitchModeAsync(bool usePhysical)
     {
-        if (_isTickInFlight || _shutdownCts.IsCancellationRequested)
+        if (IsPhysicalMode == usePhysical)
+        {
+            return;
+        }
+
+        _timer.Stop();
+        _modeCts.Cancel();
+        await _virtualSink.NeutralizeAllAsync(CancellationToken.None);
+        _modeCts.Dispose();
+        _modeCts = new CancellationTokenSource();
+
+        IsPhysicalMode = usePhysical;
+        _primaryDeviceKey = string.Empty;
+        _loopMetrics.Reset();
+        Controllers.Clear();
+
+        if (usePhysical)
+        {
+            _physicalSource.RequestRescan();
+            _coordinator = new RemappingCoordinator(_physicalSource, _identityResolver, _mappingEngine, _virtualSink);
+            ModeBanner = "CAPTURA FÍSICA REAL (Direct HID + PnP) — SALIDA VIRTUAL SIMULADA (LT/RT combinados en eje Z)";
+            StatusMessage = "Modo Captura Física activo. Solo se procesan dispositivos físicos verificados por árbol PnP.";
+        }
+        else
+        {
+            _coordinator = new RemappingCoordinator(_simulatedSource, _identityResolver, _mappingEngine, _virtualSink);
+            ModeBanner = "MODO SIMULADO — SALIDA VIRTUAL SIMULADA";
+            StatusMessage = "Modo Simulado activo (2 mandos físicos simulados -> salidas virtuales en memoria).";
+        }
+
+        OnPropertyChanged(nameof(NeutralizeCount));
+        if (IsRunning)
+        {
+            _timer.Start();
+            await StepAsync();
+        }
+    }
+
+    public async Task StepAsync()
+    {
+        if (_isTickInFlight || _modeCts.IsCancellationRequested)
         {
             return;
         }
@@ -104,25 +198,59 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _isTickInFlight = true;
         try
         {
-            var snapshots = await _coordinator.ProcessOnceAsync(_shutdownCts.Token);
-            if (snapshots.Count > 0)
+            var snapshots = await _coordinator.ProcessOnceAsync(_modeCts.Token);
+            var tick = Stopwatch.GetTimestamp();
+            _loopMetrics.RecordSample(tick);
+
+            var activeKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var rejectedCount = 0;
+
+            foreach (var snapshot in snapshots)
             {
-                if (string.IsNullOrEmpty(_primaryDeviceKey) && snapshots[0].Identity.IsEligibleForCapture)
+                if (snapshot.Status is DeviceProcessingStatus.IgnoredAmbiguous or DeviceProcessingStatus.IgnoredVirtual)
                 {
-                    _primaryDeviceKey = snapshots[0].Identity.PersistentKey;
+                    rejectedCount++;
+                    continue;
+                }
+
+                var cardKey = !string.IsNullOrWhiteSpace(snapshot.Identity.PersistentKey)
+                    ? snapshot.Identity.PersistentKey
+                    : snapshot.Identity.InstanceId;
+                activeKeys.Add(cardKey);
+
+                if (string.IsNullOrEmpty(_primaryDeviceKey) && snapshot.Identity.IsEligibleForCapture)
+                {
+                    _primaryDeviceKey = snapshot.Identity.PersistentKey;
                     ApplyRemapSelection();
                 }
 
-                Controller1.UpdateFrom(snapshots[0]);
+                var card = Controllers.FirstOrDefault(c => string.Equals(c.Key, cardKey, StringComparison.OrdinalIgnoreCase));
+                if (card is null)
+                {
+                    card = new GamepadCardViewModel(cardKey, snapshot.Identity.DisplayName);
+                    Controllers.Add(card);
+                }
+
+                card.UpdateFrom(snapshot);
             }
 
-            if (snapshots.Count > 1)
+            for (var i = Controllers.Count - 1; i >= 0; i--)
             {
-                Controller2.UpdateFrom(snapshots[1]);
+                if (!activeKeys.Contains(Controllers[i].Key))
+                {
+                    Controllers.RemoveAt(i);
+                }
             }
 
+            RejectedSummary = $"Nodos rechazados (fail-closed): {rejectedCount}";
             SampleCount++;
             OnPropertyChanged(nameof(NeutralizeCount));
+
+            if (_lastDiagnosticTick == 0 || (tick - _lastDiagnosticTick) * 1000.0 / Stopwatch.Frequency >= 500.0)
+            {
+                _lastDiagnosticTick = tick;
+                UpdateTelemetryAndDiagnostics();
+            }
         }
         catch (OperationCanceledException)
         {
@@ -133,18 +261,40 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    private void UpdateTelemetryAndDiagnostics()
+    {
+        var loop = _loopMetrics.GetSnapshot();
+        if (IsPhysicalMode)
+        {
+            var hid = _physicalSource.GetAggregateMetrics();
+            TelemetrySummary =
+                $"UI Poll: {loop.FrequencyHz:F1} Hz (p95 {loop.P95IntervalMs:F2} ms) | HID Read (NO E2E): {hid.FrequencyHz:F1} Hz avg {hid.AverageIntervalMs:F2} ms p50 {hid.P50IntervalMs:F2} p95 {hid.P95IntervalMs:F2} p99 {hid.P99IntervalMs:F2} max {hid.MaxIntervalMs:F2} ms | Desc: {_physicalSource.DisconnectCount} Recon: {_physicalSource.ReconnectCount}";
+        }
+        else
+        {
+            TelemetrySummary =
+                $"Ciclo Simulado (NO E2E): {loop.FrequencyHz:F1} Hz avg {loop.AverageIntervalMs:F2} ms p95 {loop.P95IntervalMs:F2} ms p99 {loop.P99IntervalMs:F2} ms max {loop.MaxIntervalMs:F2} ms";
+        }
+
+        var slots = _xinputProbe.ReadAllSlots();
+        var active = slots.Where(s => s.IsConnected).Select(s => $"S{s.SlotIndex}(pkt:{s.PacketNumber})").ToArray();
+        XInputDiagnostics = active.Length == 0
+            ? "XInput (diagnóstico sin vincular a PnP): 0/4 conectados"
+            : $"XInput (diagnóstico sin vincular a PnP): {active.Length}/4 [{string.Join(", ", active)}]";
+    }
+
     private void ToggleSimulation()
     {
         IsRunning = !IsRunning;
         if (IsRunning)
         {
             _timer.Start();
-            StatusMessage = "Simulación activa.";
+            StatusMessage = "Captura/simulación activa.";
         }
         else
         {
             _timer.Stop();
-            StatusMessage = "Simulación en pausa.";
+            StatusMessage = "Captura/simulación en pausa.";
         }
     }
 
@@ -157,6 +307,13 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             : "Perfil en Mando 1: Passthrough (identidad).";
     }
 
+    private void RescanPnP()
+    {
+        _physicalSource.RequestRescan();
+        StatusMessage = "Reescaneo PnP solicitado.";
+        _ = StepAsync();
+    }
+
     private void ApplyRemapSelection()
     {
         if (string.IsNullOrEmpty(_primaryDeviceKey))
@@ -167,8 +324,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         if (RemapEnabled)
         {
             var swapProfile = new MappingProfile(
-                "simulated-swap-ab-triggers",
-                "Simulated Swap A/B & Triggers",
+                "swap-ab-triggers",
+                "Swap A/B & Triggers",
                 _primaryDeviceKey,
                 [
                     new ButtonMappingRule(GamepadButtons.A, GamepadButtons.B),
@@ -188,17 +345,23 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private void ToggleDisconnect(int slotIndex)
     {
-        var currentlyConnected = _captureSource.IsConnected(slotIndex);
-        _captureSource.SetConnected(slotIndex, !currentlyConnected);
+        if (IsPhysicalMode)
+        {
+            StatusMessage = "La desconexión simulada solo aplica en Modo Simulado.";
+            return;
+        }
+
+        var currentlyConnected = _simulatedSource.IsConnected(slotIndex);
+        _simulatedSource.SetConnected(slotIndex, !currentlyConnected);
         StatusMessage = !currentlyConnected
             ? $"Mando {slotIndex + 1} reconectado (simulado)."
             : $"Mando {slotIndex + 1} desconectado: salida virtual neutralizada.";
-        _ = StepSimulationAsync();
+        _ = StepAsync();
     }
 
     private async Task NeutralizeAllAsync()
     {
-        await _coordinator.NeutralizeAllAsync(_shutdownCts.Token);
+        await _coordinator.NeutralizeAllAsync(_modeCts.Token);
         OnPropertyChanged(nameof(NeutralizeCount));
         StatusMessage = "Todas las salidas virtuales han sido neutralizadas.";
     }
@@ -206,8 +369,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public void Dispose()
     {
         _timer.Stop();
-        _shutdownCts.Cancel();
+        _modeCts.Cancel();
         _virtualSink.NeutralizeAllAsync(CancellationToken.None).GetAwaiter().GetResult();
-        _shutdownCts.Dispose();
+        _physicalSource.Dispose();
+        _modeCts.Dispose();
     }
 }

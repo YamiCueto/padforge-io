@@ -3,6 +3,7 @@ using PadForge.Application.Services;
 using PadForge.Desktop.ViewModels;
 using PadForge.Infrastructure.Identity;
 using PadForge.Infrastructure.Simulation;
+using PadForge.Infrastructure.Windows;
 
 namespace PadForge.Desktop;
 
@@ -14,17 +15,21 @@ public partial class App : System.Windows.Application
     {
         base.OnStartup(e);
 
-        var captureSource = new SimulatedInputCaptureSource();
+        var simulatedSource = new SimulatedInputCaptureSource();
         var identityResolver = new PnPDeviceIdentityResolver();
+        var enumerator = new Win32PnPDeviceEnumerator();
+        var physicalSource = new DirectHidPhysicalCaptureSource(enumerator, identityResolver);
         var mappingEngine = new DeterministicMappingEngine();
         var virtualSink = new SimulatedVirtualGamepadSink();
-        var coordinator = new RemappingCoordinator(
-            captureSource,
+        var xinputProbe = new XInputDiagnosticProbe();
+
+        _mainViewModel = new MainViewModel(
+            simulatedSource,
+            physicalSource,
             identityResolver,
             mappingEngine,
-            virtualSink);
-
-        _mainViewModel = new MainViewModel(captureSource, virtualSink, coordinator);
+            virtualSink,
+            xinputProbe);
 
         var mainWindow = new MainWindow
         {

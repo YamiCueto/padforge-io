@@ -56,28 +56,31 @@ public sealed class PnPDeviceIdentityResolver : IDeviceIdentityResolver
 
         var instanceId = descriptor.InstanceId?.Trim() ?? string.Empty;
         var parentId = descriptor.ParentInstanceId?.Trim() ?? string.Empty;
+        var containerId = descriptor.ContainerId?.Trim() ?? string.Empty;
         var displayName = string.IsNullOrWhiteSpace(descriptor.BusReportedDescription)
             ? instanceId
             : descriptor.BusReportedDescription.Trim();
 
-        if (_ownedVirtualInstanceIds.Contains(instanceId) || IsKnownVirtual(descriptor, parentId))
+        if (IsOwnedVirtual(instanceId, descriptor.AncestorInstanceIds) || IsKnownVirtual(descriptor, parentId))
         {
             return new DeviceIdentity(
                 string.Empty,
                 DeviceIdentityKeyKind.None,
                 DeviceOrigin.VirtualKnown,
                 instanceId,
-                displayName);
+                displayName,
+                containerId);
         }
 
-        if (!IsKnownPhysicalParent(parentId, descriptor.EnumeratorName))
+        if (!HasKnownPhysicalAncestor(parentId, descriptor.EnumeratorName, descriptor.AncestorInstanceIds))
         {
             return new DeviceIdentity(
                 string.Empty,
                 DeviceIdentityKeyKind.None,
                 DeviceOrigin.Ambiguous,
                 instanceId,
-                displayName);
+                displayName,
+                containerId);
         }
 
         if (IsValidatedSerial(descriptor.SerialNumber))
@@ -88,7 +91,8 @@ public sealed class PnPDeviceIdentityResolver : IDeviceIdentityResolver
                 DeviceIdentityKeyKind.ValidatedSerial,
                 DeviceOrigin.Physical,
                 instanceId,
-                displayName);
+                displayName,
+                containerId);
         }
 
         if (!string.IsNullOrWhiteSpace(descriptor.LocationPath))
@@ -99,7 +103,8 @@ public sealed class PnPDeviceIdentityResolver : IDeviceIdentityResolver
                 DeviceIdentityKeyKind.LocationPath,
                 DeviceOrigin.Physical,
                 instanceId,
-                displayName);
+                displayName,
+                containerId);
         }
 
         return new DeviceIdentity(
@@ -107,17 +112,48 @@ public sealed class PnPDeviceIdentityResolver : IDeviceIdentityResolver
             DeviceIdentityKeyKind.None,
             DeviceOrigin.Physical,
             instanceId,
-            displayName);
+            displayName,
+            containerId);
+    }
+
+    private bool IsOwnedVirtual(string instanceId, IReadOnlyList<string>? ancestors)
+    {
+        if (_ownedVirtualInstanceIds.Contains(instanceId))
+        {
+            return true;
+        }
+
+        if (ancestors is null)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < ancestors.Count; i++)
+        {
+            if (_ownedVirtualInstanceIds.Contains(ancestors[i]))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool IsKnownVirtual(DeviceDescriptor descriptor, string parentId)
     {
-        foreach (var prefix in VirtualParentPrefixes)
+        if (MatchesVirtualNode(descriptor.InstanceId) || MatchesVirtualNode(parentId))
         {
-            if (parentId.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
-                || descriptor.InstanceId.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            return true;
+        }
+
+        if (descriptor.AncestorInstanceIds is not null)
+        {
+            for (var i = 0; i < descriptor.AncestorInstanceIds.Count; i++)
             {
-                return true;
+                if (MatchesVirtualNode(descriptor.AncestorInstanceIds[i]))
+                {
+                    return true;
+                }
             }
         }
 
@@ -126,8 +162,7 @@ public sealed class PnPDeviceIdentityResolver : IDeviceIdentityResolver
 
         foreach (var token in VirtualDriverOrServiceTokens)
         {
-            if (parentId.Contains(token, StringComparison.OrdinalIgnoreCase)
-                || inf.Contains(token, StringComparison.OrdinalIgnoreCase)
+            if (inf.Contains(token, StringComparison.OrdinalIgnoreCase)
                 || enumerator.Contains(token, StringComparison.OrdinalIgnoreCase))
             {
                 return true;
@@ -137,21 +172,71 @@ public sealed class PnPDeviceIdentityResolver : IDeviceIdentityResolver
         return false;
     }
 
-    private static bool IsKnownPhysicalParent(string parentId, string? enumeratorName)
+    private static bool MatchesVirtualNode(string? nodeId)
     {
-        if (string.IsNullOrWhiteSpace(parentId))
+        if (string.IsNullOrWhiteSpace(nodeId))
         {
             return false;
         }
 
+        foreach (var prefix in VirtualParentPrefixes)
+        {
+            if (nodeId.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        foreach (var token in VirtualDriverOrServiceTokens)
+        {
+            if (nodeId.Contains(token, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasKnownPhysicalAncestor(
+        string parentId,
+        string? enumeratorName,
+        IReadOnlyList<string>? ancestors)
+    {
         if (string.Equals(enumeratorName, "ROOT", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (MatchesPhysicalPrefix(parentId))
+        {
+            return true;
+        }
+
+        if (ancestors is not null)
+        {
+            for (var i = 0; i < ancestors.Count; i++)
+            {
+                if (MatchesPhysicalPrefix(ancestors[i]))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool MatchesPhysicalPrefix(string? nodeId)
+    {
+        if (string.IsNullOrWhiteSpace(nodeId))
         {
             return false;
         }
 
         foreach (var prefix in PhysicalParentPrefixes)
         {
-            if (parentId.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            if (nodeId.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
@@ -168,17 +253,7 @@ public sealed class PnPDeviceIdentityResolver : IDeviceIdentityResolver
         }
 
         var trimmed = serial.Trim();
-        if (trimmed.Length < 4)
-        {
-            return false;
-        }
-
-        if (AllCharactersEqual(trimmed))
-        {
-            return false;
-        }
-
-        if (LooksLikeZeroPaddedPlaceholder(trimmed))
+        if (trimmed.Length < 4 || AllCharactersEqual(trimmed) || LooksLikeZeroPaddedPlaceholder(trimmed))
         {
             return false;
         }

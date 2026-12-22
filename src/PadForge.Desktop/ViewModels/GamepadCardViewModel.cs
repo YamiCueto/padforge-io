@@ -5,6 +5,11 @@ namespace PadForge.Desktop.ViewModels;
 public sealed class GamepadCardViewModel : ObservableObject
 {
     private string _title = string.Empty;
+    private string _instanceId = string.Empty;
+    private string _containerId = string.Empty;
+    private string _locationPath = string.Empty;
+    private string _parentId = string.Empty;
+    private string _enumeratorAndInf = string.Empty;
     private string _persistentKey = string.Empty;
     private string _keyKind = string.Empty;
     private string _origin = string.Empty;
@@ -20,15 +25,48 @@ public sealed class GamepadCardViewModel : ObservableObject
     private string _inputSticks = "(0, 0) | (0, 0)";
     private string _outputSticks = "(0, 0) | (0, 0)";
 
-    public GamepadCardViewModel(string title)
+    public GamepadCardViewModel(string key, string title)
     {
+        Key = key;
         _title = title;
     }
+
+    public string Key { get; }
 
     public string Title
     {
         get => _title;
         private set => SetProperty(ref _title, value);
+    }
+
+    public string InstanceId
+    {
+        get => _instanceId;
+        private set => SetProperty(ref _instanceId, value);
+    }
+
+    public string ContainerId
+    {
+        get => _containerId;
+        private set => SetProperty(ref _containerId, value);
+    }
+
+    public string LocationPath
+    {
+        get => _locationPath;
+        private set => SetProperty(ref _locationPath, value);
+    }
+
+    public string ParentId
+    {
+        get => _parentId;
+        private set => SetProperty(ref _parentId, value);
+    }
+
+    public string EnumeratorAndInf
+    {
+        get => _enumeratorAndInf;
+        private set => SetProperty(ref _enumeratorAndInf, value);
     }
 
     public string PersistentKey
@@ -118,6 +156,11 @@ public sealed class GamepadCardViewModel : ObservableObject
     public void UpdateFrom(DevicePipelineSnapshot snapshot)
     {
         Title = snapshot.Identity.DisplayName;
+        InstanceId = snapshot.Identity.InstanceId;
+        ContainerId = string.IsNullOrWhiteSpace(snapshot.Identity.ContainerId) ? "(n/a)" : snapshot.Identity.ContainerId;
+        LocationPath = string.IsNullOrWhiteSpace(snapshot.SourceDescriptor?.LocationPath) ? "(n/a)" : snapshot.SourceDescriptor.LocationPath;
+        ParentId = string.IsNullOrWhiteSpace(snapshot.SourceDescriptor?.ParentInstanceId) ? "(n/a)" : snapshot.SourceDescriptor.ParentInstanceId;
+        EnumeratorAndInf = $"{snapshot.SourceDescriptor?.EnumeratorName ?? "n/a"} | {snapshot.SourceDescriptor?.DriverInfPath ?? "n/a"}";
         PersistentKey = string.IsNullOrEmpty(snapshot.Identity.PersistentKey)
             ? "(none)"
             : snapshot.Identity.PersistentKey;
