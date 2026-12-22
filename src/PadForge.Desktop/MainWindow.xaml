@@ -1,0 +1,133 @@
+<Window x:Class="PadForge.Desktop.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="PADFORGE-IO (Modo Simulado - Sprint 0)"
+        Width="980"
+        Height="620"
+        MinWidth="860"
+        MinHeight="540"
+        Background="{StaticResource BgBrush}"
+        Foreground="{StaticResource TextBrush}"
+        WindowStartupLocation="CenterScreen">
+  <Window.Resources>
+    <Style TargetType="Button">
+      <Setter Property="Background" Value="#243244" />
+      <Setter Property="Foreground" Value="{StaticResource TextBrush}" />
+      <Setter Property="BorderBrush" Value="{StaticResource BorderBrush}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="Padding" Value="14,7" />
+      <Setter Property="Margin" Value="0,0,8,0" />
+      <Setter Property="Cursor" Value="Hand" />
+    </Style>
+    <DataTemplate x:Key="GamepadCardTemplate">
+      <Border Background="{StaticResource CardBrush}"
+              BorderBrush="{StaticResource BorderBrush}"
+              BorderThickness="1"
+              CornerRadius="8"
+              Padding="16"
+              Margin="8">
+        <StackPanel>
+          <TextBlock Text="{Binding Title}" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,6" />
+          <TextBlock Foreground="{StaticResource MutedBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,2">
+            <Run Text="PersistentKey: " /><Run Text="{Binding PersistentKey, Mode=OneWay}" Foreground="{StaticResource TextBrush}" />
+          </TextBlock>
+          <TextBlock Foreground="{StaticResource MutedBrush}" FontSize="12" Margin="0,0,0,8">
+            <Run Text="KeyKind: " /><Run Text="{Binding KeyKind, Mode=OneWay}" Foreground="{StaticResource TextBrush}" />
+            <Run Text="   |   Origin: " /><Run Text="{Binding Origin, Mode=OneWay}" Foreground="{StaticResource TextBrush}" />
+            <Run Text="   |   Status: " /><Run Text="{Binding Status, Mode=OneWay}" Foreground="{StaticResource AccentBrush}" />
+          </TextBlock>
+          <TextBlock Foreground="{StaticResource MutedBrush}" FontSize="12" Margin="0,0,0,12">
+            <Run Text="Profile: " /><Run Text="{Binding ProfileId, Mode=OneWay}" Foreground="{StaticResource TextBrush}" />
+            <Run Text="   |   Connected: " /><Run Text="{Binding IsConnected, Mode=OneWay}" Foreground="{StaticResource TextBrush}" />
+          </TextBlock>
+
+          <Border Background="#121922" CornerRadius="6" Padding="10" Margin="0,0,0,10">
+            <StackPanel>
+              <TextBlock Text="ENTRADA FÍSICA (SIMULADA)" FontSize="11" FontWeight="Bold" Foreground="{StaticResource MutedBrush}" Margin="0,0,0,6" />
+              <TextBlock FontFamily="Consolas" FontSize="12" Margin="0,0,0,4">
+                <Run Text="BTN: " /><Run Text="{Binding InputButtons, Mode=OneWay}" />
+              </TextBlock>
+              <TextBlock FontFamily="Consolas" FontSize="12" Margin="0,0,0,4">
+                <Run Text="LT: " /><Run Text="{Binding InputLeftTrigger, Mode=OneWay}" />
+              </TextBlock>
+              <ProgressBar Minimum="0" Maximum="255" Value="{Binding InputLeftTrigger, Mode=OneWay}" Height="8" Margin="0,0,0,6" Foreground="#3BA4FF" Background="#253244" />
+              <TextBlock FontFamily="Consolas" FontSize="12" Margin="0,0,0,4">
+                <Run Text="RT: " /><Run Text="{Binding InputRightTrigger, Mode=OneWay}" />
+              </TextBlock>
+              <ProgressBar Minimum="0" Maximum="255" Value="{Binding InputRightTrigger, Mode=OneWay}" Height="8" Margin="0,0,0,6" Foreground="#3BA4FF" Background="#253244" />
+              <TextBlock FontFamily="Consolas" FontSize="11" Foreground="{StaticResource MutedBrush}">
+                <Run Text="LS | RS: " /><Run Text="{Binding InputSticks, Mode=OneWay}" Foreground="{StaticResource TextBrush}" />
+              </TextBlock>
+            </StackPanel>
+          </Border>
+
+          <Border Background="#121922" CornerRadius="6" Padding="10">
+            <StackPanel>
+              <TextBlock Text="SALIDA VIRTUAL (SIMULADA EN MEMORIA)" FontSize="11" FontWeight="Bold" Foreground="{StaticResource AccentBrush}" Margin="0,0,0,6" />
+              <TextBlock FontFamily="Consolas" FontSize="12" Margin="0,0,0,4">
+                <Run Text="BTN: " /><Run Text="{Binding OutputButtons, Mode=OneWay}" />
+              </TextBlock>
+              <TextBlock FontFamily="Consolas" FontSize="12" Margin="0,0,0,4">
+                <Run Text="LT: " /><Run Text="{Binding OutputLeftTrigger, Mode=OneWay}" />
+              </TextBlock>
+              <ProgressBar Minimum="0" Maximum="255" Value="{Binding OutputLeftTrigger, Mode=OneWay}" Height="8" Margin="0,0,0,6" Foreground="#4CD19A" Background="#253244" />
+              <TextBlock FontFamily="Consolas" FontSize="12" Margin="0,0,0,4">
+                <Run Text="RT: " /><Run Text="{Binding OutputRightTrigger, Mode=OneWay}" />
+              </TextBlock>
+              <ProgressBar Minimum="0" Maximum="255" Value="{Binding OutputRightTrigger, Mode=OneWay}" Height="8" Margin="0,0,0,6" Foreground="#4CD19A" Background="#253244" />
+              <TextBlock FontFamily="Consolas" FontSize="11" Foreground="{StaticResource MutedBrush}">
+                <Run Text="LS | RS: " /><Run Text="{Binding OutputSticks, Mode=OneWay}" Foreground="{StaticResource TextBrush}" />
+              </TextBlock>
+            </StackPanel>
+          </Border>
+        </StackPanel>
+      </Border>
+    </DataTemplate>
+  </Window.Resources>
+
+  <Grid Margin="16">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="*" />
+      <RowDefinition Height="Auto" />
+    </Grid.RowDefinitions>
+
+    <Border Grid.Row="0"
+            Background="{StaticResource WarnBgBrush}"
+            BorderBrush="{StaticResource WarnBorderBrush}"
+            BorderThickness="1"
+            CornerRadius="6"
+            Padding="12,8"
+            Margin="8,0,8,12">
+      <DockPanel>
+        <TextBlock Text="{Binding ModeBanner}" FontWeight="Bold" FontSize="13" Foreground="#F6C445" />
+        <TextBlock DockPanel.Dock="Right" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12" Foreground="{StaticResource TextBrush}">
+          <Run Text="Muestras: " /><Run Text="{Binding SampleCount, Mode=OneWay}" />
+          <Run Text="  |  Neutralizaciones: " /><Run Text="{Binding NeutralizeCount, Mode=OneWay}" />
+        </TextBlock>
+      </DockPanel>
+    </Border>
+
+    <WrapPanel Grid.Row="1" Margin="8,0,8,8">
+      <Button Content="Pausar / Reanudar" Command="{Binding ToggleSimulationCommand}" />
+      <Button Content="Alternar Swap Mando 1" Command="{Binding ToggleRemapCommand}" />
+      <Button Content="Conectar/Desconectar Mando 1" Command="{Binding ToggleDisconnectController1Command}" />
+      <Button Content="Conectar/Desconectar Mando 2" Command="{Binding ToggleDisconnectController2Command}" />
+      <Button Content="Neutralizar Salidas" Command="{Binding NeutralizeAllCommand}" />
+    </WrapPanel>
+
+    <Grid Grid.Row="2">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*" />
+        <ColumnDefinition Width="*" />
+      </Grid.ColumnDefinitions>
+      <ContentControl Grid.Column="0" Content="{Binding Controller1}" ContentTemplate="{StaticResource GamepadCardTemplate}" />
+      <ContentControl Grid.Column="1" Content="{Binding Controller2}" ContentTemplate="{StaticResource GamepadCardTemplate}" />
+    </Grid>
+
+    <Border Grid.Row="3" Margin="8,8,8,0" Padding="10,6" Background="#141C25" CornerRadius="4">
+      <TextBlock Text="{Binding StatusMessage}" FontSize="12" Foreground="{StaticResource MutedBrush}" />
+    </Border>
+  </Grid>
+</Window>

@@ -1,0 +1,27 @@
+{
+  "profileId": "simulated-default",
+  "name": "Simulated Swap A/B & Triggers",
+  "targetDeviceKey": "loc:PCIROOT(80)#PCI(1400)#USBROOT(0)#USB(2)",
+  "buttonRules": [
+    {
+      "source": "A",
+      "target": "B"
+    },
+    {
+      "source": "B",
+      "target": "A"
+    }
+  ],
+  "triggerRules": [
+    {
+      "source": "Left",
+      "target": "Right",
+      "activationThreshold": 0
+    },
+    {
+      "source": "Right",
+      "target": "Left",
+      "activationThreshold": 0
+    }
+  ]
+}
