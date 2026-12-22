@@ -14,7 +14,10 @@ public sealed class ViGEmVirtualGamepadSink : IVirtualGamepadSink, IDisposable
     private readonly Dictionary<string, IXbox360Controller> _controllers = new(StringComparer.Ordinal);
     private readonly Queue<VirtualSinkLifecycleEvent> _events = new();
     private ViGEmClient? _client;
+    private long _submitCount;
     private bool _disposed;
+
+    public long SubmitCount => Interlocked.Read(ref _submitCount);
 
     public IReadOnlyList<string> ActiveDeviceIds
     {
@@ -61,8 +64,17 @@ public sealed class ViGEmVirtualGamepadSink : IVirtualGamepadSink, IDisposable
             var controller = _client.CreateXbox360Controller();
             controller.AutoSubmitReport = false;
             controller.Connect();
-            ViGEmReportMapper.ApplyToController(controller, GamepadState.Neutral);
-            controller.SubmitReport();
+
+            try
+            {
+                ViGEmReportMapper.ApplyToController(controller, GamepadState.Neutral);
+                controller.SubmitReport();
+            }
+            catch
+            {
+                SafeDisconnect(logicalDeviceId, controller);
+                throw;
+            }
 
             _controllers[logicalDeviceId] = controller;
             RecordEvent(logicalDeviceId, "Created", "Xbox 360 virtual controller connected and neutralized.");
@@ -86,10 +98,7 @@ public sealed class ViGEmVirtualGamepadSink : IVirtualGamepadSink, IDisposable
 
             ViGEmReportMapper.ApplyToController(controller, state);
             controller.SubmitReport();
-            RecordEvent(
-                logicalDeviceId,
-                "Updated",
-                $"BTN={state.Buttons} LT={state.Triggers.Left} RT={state.Triggers.Right} LS=({state.Thumbsticks.LeftX},{state.Thumbsticks.LeftY}) RS=({state.Thumbsticks.RightX},{state.Thumbsticks.RightY})");
+            Interlocked.Increment(ref _submitCount);
         }
 
         return Task.CompletedTask;
@@ -148,6 +157,28 @@ public sealed class ViGEmVirtualGamepadSink : IVirtualGamepadSink, IDisposable
             }
 
             SafeDisconnect(logicalDeviceId, controller);
+        }
+
+        return Task.CompletedTask;
+    }
+
+    public Task RemoveAllAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return Task.CompletedTask;
+            }
+
+            foreach (var pair in _controllers)
+            {
+                SafeDisconnect(pair.Key, pair.Value);
+            }
+
+            _controllers.Clear();
         }
 
         return Task.CompletedTask;

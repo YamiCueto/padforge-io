@@ -2,12 +2,14 @@ using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
 using System.Windows;
+using System.Windows.Input;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using PadForge.Application.Contracts;
 using PadForge.Application.Models;
 using PadForge.Application.Services;
 using PadForge.Desktop.Controls;
+using PadForge.Desktop.Services;
 using PadForge.Domain;
 using PadForge.Infrastructure.Identity;
 using PadForge.Infrastructure.Persistence;
@@ -18,31 +20,19 @@ namespace PadForge.Desktop.ViewModels;
 
 public sealed class MainViewModel : ObservableObject, IDisposable
 {
-    private const string ExperimentalVirtual1 = "virtual:exp-pad-1";
-    private const string ExperimentalVirtual2 = "virtual:exp-pad-2";
-
-    private readonly SimulatedInputCaptureSource _simulatedSource;
-    private readonly GameInputV4PhysicalCaptureSource _gameInputSource;
-    private readonly DirectHidPhysicalCaptureSource _directHidSource;
-    private readonly PnPDeviceIdentityResolver _identityResolver;
-    private readonly IMappingEngine _mappingEngine;
-    private readonly SimulatedVirtualGamepadSink _virtualSink;
-    private readonly ViGEmVirtualGamepadSink _experimentalViGEmSink;
-    private readonly XInputDiagnosticProbe _xinputProbe;
+    private readonly CaptureSessionService _session;
+    private readonly VirtualLabService _virtualLab;
     private readonly JsonProfileStore _profileStore;
     private readonly IDevicePreferencesStore _preferencesStore;
     private readonly DispatcherTimer _timer;
-    private readonly CaptureMetricsTracker _loopMetrics = new();
+    private readonly CaptureMetricsTracker _uiRefreshMetrics = new();
     private readonly Dictionary<string, DevicePreferences> _preferencesByKey = new(StringComparer.OrdinalIgnoreCase);
-    private CancellationTokenSource _modeCts = new();
-    private RemappingCoordinator _coordinator;
     private MappingEditHistory? _editHistory;
     private AppSection _currentSection = AppSection.Home;
     private CaptureMode _activeMode = CaptureMode.Simulated;
     private ControllerLayoutId _defaultLayout = ControllerLayoutId.Xbox360;
     private int _uiRefreshIntervalMs = 33;
     private bool _isRunning = true;
-    private bool _isTickInFlight;
     private bool _hasUnsavedEditorChanges;
     private bool _suppressSelectionSync;
     private bool _isLearningMode;
@@ -50,6 +40,16 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private long _sampleCount;
     private long _lastDiagnosticTick;
     private ControllerCardViewModel? _selectedController;
+    private ControllerCardViewModel? _realRouteController1;
+    private ControllerCardViewModel? _realRouteController2;
+    private ProfileItemViewModel? _realRouteProfile1;
+    private ProfileItemViewModel? _realRouteProfile2;
+    private int _realRouteCount = 1;
+    private string _emergencyHotkeyText = "Ctrl+Shift+F12";
+    private string _realRoutingStatus = "Inactivo (inicio seguro: sin dispositivos virtuales creados)";
+    private string _realRoute1Summary = "Ruta 1: sin iniciar";
+    private string _realRoute2Summary = "Ruta 2: sin iniciar";
+    private string _engineMetricsSummary = "Motor: inicializando...";
     private ProfileItemViewModel? _selectedProfile;
     private ProfileItemViewModel? _editingProfile;
     private LogicalInput _selectedLogicalInput = LogicalInput.A;
@@ -79,18 +79,20 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         JsonProfileStore profileStore,
         IDevicePreferencesStore preferencesStore)
     {
-        _simulatedSource = simulatedSource;
-        _gameInputSource = gameInputSource;
-        _directHidSource = directHidSource;
-        _identityResolver = identityResolver;
-        _mappingEngine = mappingEngine;
-        _virtualSink = virtualSink;
-        _experimentalViGEmSink = experimentalViGEmSink;
-        _xinputProbe = xinputProbe;
+        _session = new CaptureSessionService(
+            simulatedSource,
+            gameInputSource,
+            directHidSource,
+            identityResolver,
+            mappingEngine,
+            virtualSink,
+            experimentalViGEmSink,
+            xinputProbe);
+        _virtualLab = new VirtualLabService(experimentalViGEmSink);
         _profileStore = profileStore;
         _preferencesStore = preferencesStore;
 
-        _coordinator = new RemappingCoordinator(_simulatedSource, _identityResolver, _mappingEngine, _virtualSink);
+        RouteCountOptions = [1, 2];
 
         Controllers = [];
         Profiles = [];
@@ -181,11 +183,16 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         ToggleDisconnectController1Command = new RelayCommand(() => ToggleDisconnect(0));
         ToggleDisconnectController2Command = new RelayCommand(() => ToggleDisconnect(1));
         NeutralizeAllCommand = new RelayCommand(() => _ = NeutralizeAllAsync());
-        CreateVirtual1Command = new RelayCommand(() => _ = CreateExperimentalVirtualAsync(ExperimentalVirtual1));
-        CreateVirtual2Command = new RelayCommand(() => _ = CreateExperimentalVirtualAsync(ExperimentalVirtual2));
+        CreateVirtual1Command = new RelayCommand(() => _ = CreateExperimentalVirtualAsync(VirtualLabService.ExperimentalVirtual1));
+        CreateVirtual2Command = new RelayCommand(() => _ = CreateExperimentalVirtualAsync(VirtualLabService.ExperimentalVirtual2));
         EmitSyntheticVirtualTestCommand = new RelayCommand(() => _ = EmitSyntheticVirtualTestAsync());
         NeutralizeVirtualsCommand = new RelayCommand(() => _ = NeutralizeExperimentalVirtualsAsync());
         RemoveVirtualsCommand = new RelayCommand(() => _ = RemoveExperimentalVirtualsAsync());
+        StartRealRoutingCommand = new RelayCommand(() => _ = StartRealRoutingAsync());
+        StopRealRoutingCommand = new RelayCommand(() => _ = StopRealRoutingAsync());
+        EmergencyStopCommand = new RelayCommand(() => _ = EmergencyStopAsync());
+        NeutralizeRealVirtualsCommand = new RelayCommand(() => _ = NeutralizeExperimentalVirtualsAsync());
+        RemoveRealVirtualsCommand = new RelayCommand(() => _ = RemoveAllRealVirtualsAsync());
 
         UndoCommand = new RelayCommand(UndoEdit, () => CanUndo);
         RedoCommand = new RelayCommand(RedoEdit, () => CanRedo);
@@ -209,10 +216,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         {
             Interval = TimeSpan.FromMilliseconds(_uiRefreshIntervalMs)
         };
-        _timer.Tick += async (_, _) => await StepAsync();
+        _timer.Tick += (_, _) => RefreshUiFromSnapshot();
 
         _ = InitializeAsync();
     }
+
+    public IReadOnlyList<int> RouteCountOptions { get; }
 
     public ObservableCollection<ControllerCardViewModel> Controllers { get; }
 
@@ -269,6 +278,16 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public RelayCommand NeutralizeVirtualsCommand { get; }
 
     public RelayCommand RemoveVirtualsCommand { get; }
+
+    public RelayCommand StartRealRoutingCommand { get; }
+
+    public RelayCommand StopRealRoutingCommand { get; }
+
+    public RelayCommand EmergencyStopCommand { get; }
+
+    public RelayCommand NeutralizeRealVirtualsCommand { get; }
+
+    public RelayCommand RemoveRealVirtualsCommand { get; }
 
     public RelayCommand UndoCommand { get; }
 
@@ -659,7 +678,80 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         private set => SetProperty(ref _sampleCount, value);
     }
 
-    public int NeutralizeCount => _virtualSink.NeutralizeCount;
+    public int NeutralizeCount => _session.PreviewNeutralizeCount;
+
+    public bool IsRealRoutingActive => _session.IsRealRoutingActive;
+
+    public int RealRouteCount
+    {
+        get => _realRouteCount;
+        set
+        {
+            if (SetProperty(ref _realRouteCount, Math.Clamp(value, 1, 2)))
+            {
+                OnPropertyChanged(nameof(IsSecondRouteEnabled));
+            }
+        }
+    }
+
+    public bool IsSecondRouteEnabled => _realRouteCount == 2;
+
+    public ControllerCardViewModel? RealRouteController1
+    {
+        get => _realRouteController1;
+        set => SetProperty(ref _realRouteController1, value);
+    }
+
+    public ControllerCardViewModel? RealRouteController2
+    {
+        get => _realRouteController2;
+        set => SetProperty(ref _realRouteController2, value);
+    }
+
+    public ProfileItemViewModel? RealRouteProfile1
+    {
+        get => _realRouteProfile1;
+        set => SetProperty(ref _realRouteProfile1, value);
+    }
+
+    public ProfileItemViewModel? RealRouteProfile2
+    {
+        get => _realRouteProfile2;
+        set => SetProperty(ref _realRouteProfile2, value);
+    }
+
+    public string EmergencyHotkeyText
+    {
+        get => _emergencyHotkeyText;
+        set => SetProperty(ref _emergencyHotkeyText, value);
+    }
+
+    public string RealRoutingStatus
+    {
+        get => _realRoutingStatus;
+        private set => SetProperty(ref _realRoutingStatus, value);
+    }
+
+    public string RealRoute1Summary
+    {
+        get => _realRoute1Summary;
+        private set => SetProperty(ref _realRoute1Summary, value);
+    }
+
+    public string RealRoute2Summary
+    {
+        get => _realRoute2Summary;
+        private set => SetProperty(ref _realRoute2Summary, value);
+    }
+
+    public string EngineMetricsSummary
+    {
+        get => _engineMetricsSummary;
+        private set => SetProperty(ref _engineMetricsSummary, value);
+    }
+
+    public string PhysicalIsolationWarning =>
+        "Los mandos físicos y virtuales pueden ser visibles simultáneamente para otras aplicaciones.";
 
     public string StatusMessage
     {
@@ -754,9 +846,13 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
         SelectedProfile = Profiles.FirstOrDefault(p => p.ProfileId == DefaultProfilesFactory.DefaultProfileId)
             ?? Profiles.FirstOrDefault();
+        RealRouteProfile1 ??= Profiles.FirstOrDefault(p => p.ProfileId == DefaultProfilesFactory.EFootballExampleProfileId)
+            ?? SelectedProfile;
+        RealRouteProfile2 ??= SelectedProfile;
 
+        await _session.StartPreviewEngineAsync();
         _timer.Start();
-        await StepAsync();
+        RefreshUiFromSnapshot();
     }
 
     public async Task SwitchModeAsync(CaptureMode mode)
@@ -766,150 +862,127 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        _timer.Stop();
-        _modeCts.Cancel();
-        await _virtualSink.NeutralizeAllAsync(CancellationToken.None);
-        _modeCts.Dispose();
-        _modeCts = new CancellationTokenSource();
+        if (IsRealRoutingActive)
+        {
+            await StopRealRoutingAsync();
+        }
 
         ActiveMode = mode;
-        _loopMetrics.Reset();
+        _uiRefreshMetrics.Reset();
         Controllers.Clear();
         SelectedController = null;
+        RealRouteController1 = null;
+        RealRouteController2 = null;
         OnPropertyChanged(nameof(HasControllers));
         OnPropertyChanged(nameof(HasNoControllers));
         OnPropertyChanged(nameof(ConnectedControllersCount));
         OnPropertyChanged(nameof(ConnectedControllersSummary));
         OnPropertyChanged(nameof(FooterConnectionLabel));
 
-        switch (mode)
-        {
-            case CaptureMode.GameInputV4:
-                _gameInputSource.EnsureInitialized();
-                _coordinator = new RemappingCoordinator(_gameInputSource, _identityResolver, _mappingEngine, _virtualSink);
-                StatusMessage = _gameInputSource.IsRuntimeAvailable
-                    ? "Captura física GameInput v4 activa (vista previa simulada)."
-                    : $"GameInput v4 no disponible (0x{_gameInputSource.LastInitializeHResult:X8}).";
-                break;
-
-            case CaptureMode.DirectHid:
-                _directHidSource.RequestRescan();
-                _coordinator = new RemappingCoordinator(_directHidSource, _identityResolver, _mappingEngine, _virtualSink);
-                StatusMessage = "Direct HID activo (alternativa limitada: LT/RT combinados en eje Z).";
-                break;
-
-            default:
-                _coordinator = new RemappingCoordinator(_simulatedSource, _identityResolver, _mappingEngine, _virtualSink);
-                StatusMessage = "Modo Simulado activo (salida en vista previa).";
-                break;
-        }
-
+        StatusMessage = await _session.SwitchPreviewModeAsync(mode);
         OnPropertyChanged(nameof(NeutralizeCount));
-        if (IsRunning)
-        {
-            _timer.Start();
-            await StepAsync();
-        }
+        RefreshUiFromSnapshot();
     }
 
-    public async Task StepAsync()
+    public Task StepAsync()
     {
-        if (_isTickInFlight || _modeCts.IsCancellationRequested)
+        RefreshUiFromSnapshot();
+        return Task.CompletedTask;
+    }
+
+    private void RefreshUiFromSnapshot()
+    {
+        var snapshots = _session.CurrentDisplaySnapshots;
+        var tick = Stopwatch.GetTimestamp();
+        _uiRefreshMetrics.RecordSample(tick);
+
+        var rejectedCount = 0;
+
+        foreach (var snapshot in snapshots)
         {
-            return;
-        }
-
-        _isTickInFlight = true;
-        try
-        {
-            var snapshots = await _coordinator.ProcessOnceAsync(_modeCts.Token);
-            var tick = Stopwatch.GetTimestamp();
-            _loopMetrics.RecordSample(tick);
-
-            var rejectedCount = 0;
-
-            foreach (var snapshot in snapshots)
+            if (snapshot.Status is DeviceProcessingStatus.IgnoredAmbiguous or DeviceProcessingStatus.IgnoredVirtual)
             {
-                if (snapshot.Status is DeviceProcessingStatus.IgnoredAmbiguous or DeviceProcessingStatus.IgnoredVirtual)
-                {
-                    rejectedCount++;
-                    continue;
-                }
+                rejectedCount++;
+                continue;
+            }
 
-                var key = snapshot.Identity.PersistentKey;
-                if (string.IsNullOrWhiteSpace(key))
-                {
-                    continue;
-                }
+            var key = snapshot.Identity.PersistentKey;
+            if (string.IsNullOrWhiteSpace(key))
+            {
+                continue;
+            }
 
-                var card = Controllers.FirstOrDefault(c => string.Equals(c.PersistentKey, key, StringComparison.OrdinalIgnoreCase));
-                if (card is null)
-                {
-                    var pref = _preferencesByKey.TryGetValue(key, out var stored)
-                        ? stored
-                        : new DevicePreferences(
-                            key,
-                            $"Mando {Controllers.Count + 1}",
-                            _defaultLayout,
-                            DefaultProfilesFactory.DefaultProfileId);
-
-                    var profileName = Profiles.FirstOrDefault(p => p.ProfileId == pref.AssignedProfileId)?.Name ?? "Predeterminado";
-                    card = new ControllerCardViewModel(
+            var card = Controllers.FirstOrDefault(c => string.Equals(c.PersistentKey, key, StringComparison.OrdinalIgnoreCase));
+            if (card is null)
+            {
+                var pref = _preferencesByKey.TryGetValue(key, out var stored)
+                    ? stored
+                    : new DevicePreferences(
                         key,
-                        pref.CustomName,
-                        pref.VisualLayout,
-                        pref.AssignedProfileId,
-                        profileName,
-                        ResolveConnectionType(snapshot))
-                    {
-                        Renamed = renamedCard =>
-                        {
-                            _ = SavePreferencesAsync();
-                        },
-                        AssignedProfileChanged = OnCardProfileChanged
-                    };
-                    Controllers.Add(card);
-                    ApplyProfileToCoordinator(key, pref.AssignedProfileId);
+                        $"Mando {Controllers.Count + 1}",
+                        _defaultLayout,
+                        DefaultProfilesFactory.DefaultProfileId);
 
-                    if (SelectedController is null)
+                var profileName = Profiles.FirstOrDefault(p => p.ProfileId == pref.AssignedProfileId)?.Name ?? "Predeterminado";
+                card = new ControllerCardViewModel(
+                    key,
+                    pref.CustomName,
+                    pref.VisualLayout,
+                    pref.AssignedProfileId,
+                    profileName,
+                    ResolveConnectionType(snapshot))
+                {
+                    Renamed = renamedCard =>
                     {
-                        SelectedController = card;
-                    }
+                        _ = SavePreferencesAsync();
+                    },
+                    AssignedProfileChanged = OnCardProfileChanged
+                };
+                Controllers.Add(card);
+                ApplyProfileToCoordinator(key, pref.AssignedProfileId);
+
+                if (SelectedController is null)
+                {
+                    SelectedController = card;
                 }
 
-                card.UpdateFrom(snapshot, ResolveConnectionType(snapshot));
+                if (RealRouteController1 is null)
+                {
+                    RealRouteController1 = card;
+                }
+                else if (RealRouteController2 is null && !ReferenceEquals(RealRouteController1, card))
+                {
+                    RealRouteController2 = card;
+                }
             }
 
-            if (_isLearningMode && _selectedController is not null && _selectedController.IsConnected)
-            {
-                TryCaptureLearningButton(_selectedController.InputState);
-            }
-
-            OnPropertyChanged(nameof(HasControllers));
-            OnPropertyChanged(nameof(HasNoControllers));
-            OnPropertyChanged(nameof(ConnectedControllersCount));
-            OnPropertyChanged(nameof(ConnectedControllersSummary));
-            OnPropertyChanged(nameof(FooterConnectionLabel));
-            OnPropertyChanged(nameof(EditorLiveState));
-            OnPropertyChanged(nameof(EditorOutputState));
-            OnPropertyChanged(nameof(EditorControllerConnected));
-
-            RejectedSummary = $"Nodos rechazados (fail-closed): {rejectedCount}";
-            SampleCount++;
-            OnPropertyChanged(nameof(NeutralizeCount));
-
-            if (_lastDiagnosticTick == 0 || (tick - _lastDiagnosticTick) * 1000.0 / Stopwatch.Frequency >= 500.0)
-            {
-                _lastDiagnosticTick = tick;
-                UpdateTelemetryAndDiagnostics();
-            }
+            card.UpdateFrom(snapshot, ResolveConnectionType(snapshot));
         }
-        catch (OperationCanceledException)
+
+        if (_isLearningMode && _selectedController is not null && _selectedController.IsConnected)
         {
+            TryCaptureLearningButton(_selectedController.InputState);
         }
-        finally
+
+        OnPropertyChanged(nameof(HasControllers));
+        OnPropertyChanged(nameof(HasNoControllers));
+        OnPropertyChanged(nameof(ConnectedControllersCount));
+        OnPropertyChanged(nameof(ConnectedControllersSummary));
+        OnPropertyChanged(nameof(FooterConnectionLabel));
+        OnPropertyChanged(nameof(EditorLiveState));
+        OnPropertyChanged(nameof(EditorOutputState));
+        OnPropertyChanged(nameof(EditorControllerConnected));
+        OnPropertyChanged(nameof(IsRealRoutingActive));
+
+        UpdateRouteSummaries();
+        RejectedSummary = $"Nodos rechazados (fail-closed): {rejectedCount}";
+        SampleCount++;
+        OnPropertyChanged(nameof(NeutralizeCount));
+
+        if (_lastDiagnosticTick == 0 || (tick - _lastDiagnosticTick) * 1000.0 / Stopwatch.Frequency >= 400.0)
         {
-            _isTickInFlight = false;
+            _lastDiagnosticTick = tick;
+            UpdateTelemetryAndDiagnostics();
         }
     }
 
@@ -1178,7 +1251,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         HasUnsavedEditorChanges = true;
         if (_selectedController is not null)
         {
-            _coordinator.SetProfile(updated with { TargetDeviceKey = _selectedController.PersistentKey });
+            _session.SetProfile(updated with { TargetDeviceKey = _selectedController.PersistentKey });
         }
 
         RefreshEditorIndicators();
@@ -1195,7 +1268,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         var prev = _editHistory.Undo();
         if (_selectedController is not null)
         {
-            _coordinator.SetProfile(prev with { TargetDeviceKey = _selectedController.PersistentKey });
+            _session.SetProfile(prev with { TargetDeviceKey = _selectedController.PersistentKey });
         }
 
         HasUnsavedEditorChanges = true;
@@ -1213,7 +1286,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         var next = _editHistory.Redo();
         if (_selectedController is not null)
         {
-            _coordinator.SetProfile(next with { TargetDeviceKey = _selectedController.PersistentKey });
+            _session.SetProfile(next with { TargetDeviceKey = _selectedController.PersistentKey });
         }
 
         HasUnsavedEditorChanges = true;
@@ -1472,11 +1545,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         var profile = Profiles.FirstOrDefault(p => p.ProfileId == profileId)?.Profile;
         if (profile is not null)
         {
-            _coordinator.SetProfile(profile with { TargetDeviceKey = persistentKey });
+            _session.SetProfile(profile with { TargetDeviceKey = persistentKey });
         }
         else
         {
-            _coordinator.ClearProfile(persistentKey);
+            _session.ClearProfile(persistentKey);
         }
     }
 
@@ -1520,101 +1593,175 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         return string.IsNullOrWhiteSpace(collapsed) ? "perfil" : collapsed;
     }
 
-    private async Task CreateExperimentalVirtualAsync(string virtualId)
+    public bool MatchesEmergencyHotkey(Key key, ModifierKeys modifiers)
     {
-        try
+        var text = _emergencyHotkeyText?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(text))
         {
-            await _experimentalViGEmSink.EnsureCreatedAsync(virtualId, CancellationToken.None);
-            VirtualLabStatus = $"ViGEmBus experimental activos: {_experimentalViGEmSink.ActiveDeviceIds.Count} [{string.Join(", ", _experimentalViGEmSink.ActiveDeviceIds)}]";
-        }
-        catch (Exception ex)
-        {
-            VirtualLabStatus = $"Error creando virtual '{virtualId}': {ex.Message}";
+            return false;
         }
 
+        var parts = text.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var requiredMods = ModifierKeys.None;
+        Key requiredKey = Key.None;
+
+        foreach (var part in parts)
+        {
+            if (part.Equals("Ctrl", StringComparison.OrdinalIgnoreCase) || part.Equals("Control", StringComparison.OrdinalIgnoreCase))
+            {
+                requiredMods |= ModifierKeys.Control;
+            }
+            else if (part.Equals("Shift", StringComparison.OrdinalIgnoreCase))
+            {
+                requiredMods |= ModifierKeys.Shift;
+            }
+            else if (part.Equals("Alt", StringComparison.OrdinalIgnoreCase))
+            {
+                requiredMods |= ModifierKeys.Alt;
+            }
+            else if (Enum.TryParse<Key>(part, ignoreCase: true, out var parsedKey))
+            {
+                requiredKey = parsedKey;
+            }
+        }
+
+        var actualKey = key == Key.System ? Key.None : key;
+        return requiredKey != Key.None && actualKey == requiredKey && modifiers == requiredMods;
+    }
+
+    private async Task StartRealRoutingAsync()
+    {
+        var routes = new List<(string PersistentKey, MappingProfile Profile)>();
+        if (RealRouteController1 is not null && RealRouteProfile1 is not null)
+        {
+            routes.Add((RealRouteController1.PersistentKey, RealRouteProfile1.Profile));
+        }
+
+        if (RealRouteCount == 2 && RealRouteController2 is not null && RealRouteProfile2 is not null)
+        {
+            routes.Add((RealRouteController2.PersistentKey, RealRouteProfile2.Profile));
+        }
+
+        var (success, message) = await _session.StartRealRoutingAsync(routes);
+        RealRoutingStatus = message;
+        StatusMessage = message;
+        OnPropertyChanged(nameof(IsRealRoutingActive));
+        if (success)
+        {
+            ActiveMode = CaptureMode.GameInputV4;
+        }
+
+        RefreshLifecycleLog();
+    }
+
+    private async Task StopRealRoutingAsync()
+    {
+        await _session.StopRealRoutingAsync();
+        RealRoutingStatus = "Enrutamiento real detenido. Dispositivos virtuales eliminados.";
+        StatusMessage = RealRoutingStatus;
+        OnPropertyChanged(nameof(IsRealRoutingActive));
+        RefreshLifecycleLog();
+    }
+
+    private async Task EmergencyStopAsync()
+    {
+        await _session.EmergencyStopAsync();
+        RealRoutingStatus = $"PARADA DE EMERGENCIA ejecutada ({_emergencyHotkeyText}). Todas las salidas neutralizadas y virtuales eliminados.";
+        VirtualLabStatus = "ViGEmBus experimental: detenido por emergencia (0 activos).";
+        StatusMessage = RealRoutingStatus;
+        OnPropertyChanged(nameof(IsRealRoutingActive));
+        RefreshLifecycleLog();
+    }
+
+    private void UpdateRouteSummaries()
+    {
+        RealRoute1Summary = FormatRouteSummary(1, RealRouteController1, RealRouteProfile1);
+        RealRoute2Summary = RealRouteCount == 2
+            ? FormatRouteSummary(2, RealRouteController2, RealRouteProfile2)
+            : "Ruta 2: deshabilitada (modo 1 ruta)";
+    }
+
+    private string FormatRouteSummary(int index, ControllerCardViewModel? controller, ProfileItemViewModel? profile)
+    {
+        if (controller is null)
+        {
+            return $"Ruta {index}: sin mando asignado";
+        }
+
+        var stateLabel = IsRealRoutingActive ? "ACTIVA" : "En espera";
+        return $"Ruta {index} [{stateLabel}] {controller.CustomName} ({profile?.Name ?? "Identity"}) | IN: {controller.InputButtonsText} | OUT: {controller.OutputButtonsText}";
+    }
+
+    private async Task CreateExperimentalVirtualAsync(string virtualId)
+    {
+        VirtualLabStatus = await _virtualLab.CreateAsync(virtualId);
         RefreshLifecycleLog();
     }
 
     private async Task EmitSyntheticVirtualTestAsync()
     {
-        try
-        {
-            var ids = _experimentalViGEmSink.ActiveDeviceIds;
-            if (ids.Contains(ExperimentalVirtual1))
-            {
-                await _experimentalViGEmSink.SubmitAsync(
-                    ExperimentalVirtual1,
-                    new GamepadState(GamepadButtons.A | GamepadButtons.LeftShoulder, new TriggerState(255, 0), new ThumbstickState(20000, 0, 0, 0)),
-                    CancellationToken.None);
-            }
-
-            if (ids.Contains(ExperimentalVirtual2))
-            {
-                await _experimentalViGEmSink.SubmitAsync(
-                    ExperimentalVirtual2,
-                    new GamepadState(GamepadButtons.Y | GamepadButtons.RightShoulder, new TriggerState(0, 255), new ThumbstickState(0, 0, -20000, 12000)),
-                    CancellationToken.None);
-            }
-
-            VirtualLabStatus = ids.Count == 0
-                ? "ViGEmBus experimental: no hay mandos virtuales creados."
-                : $"Test sintético emitido a {ids.Count} mando(s) virtual(es).";
-        }
-        catch (Exception ex)
-        {
-            VirtualLabStatus = $"Error emitiendo test sintético: {ex.Message}";
-        }
-
+        VirtualLabStatus = await _virtualLab.EmitSyntheticTestAsync();
         RefreshLifecycleLog();
     }
 
     private async Task NeutralizeExperimentalVirtualsAsync()
     {
-        await _experimentalViGEmSink.NeutralizeAllAsync(CancellationToken.None);
-        VirtualLabStatus = $"ViGEmBus experimental neutralizados ({_experimentalViGEmSink.ActiveDeviceIds.Count} activos).";
+        VirtualLabStatus = await _virtualLab.NeutralizeAllAsync();
         RefreshLifecycleLog();
     }
 
     private async Task RemoveExperimentalVirtualsAsync()
     {
-        await _experimentalViGEmSink.RemoveAsync(ExperimentalVirtual1, CancellationToken.None);
-        await _experimentalViGEmSink.RemoveAsync(ExperimentalVirtual2, CancellationToken.None);
-        VirtualLabStatus = "ViGEmBus experimental: dispositivos eliminados (0 activos).";
+        VirtualLabStatus = await _virtualLab.RemoveLabVirtualsAsync();
+        RefreshLifecycleLog();
+    }
+
+    private async Task RemoveAllRealVirtualsAsync()
+    {
+        await _session.StopRealRoutingAsync();
+        VirtualLabStatus = await _virtualLab.RemoveAllVirtualsAsync();
+        RealRoutingStatus = "Dispositivos virtuales eliminados (0 activos).";
+        OnPropertyChanged(nameof(IsRealRoutingActive));
         RefreshLifecycleLog();
     }
 
     private void RefreshLifecycleLog()
     {
-        var events = _experimentalViGEmSink.RecentEvents.TakeLast(8)
-            .Select(e => $"[{e.Action}] {e.LogicalDeviceId}: {e.Details}")
-            .ToArray();
-        LifecycleLogText = events.Length == 0 ? "Sin eventos experimentales aún." : string.Join(Environment.NewLine, events);
+        LifecycleLogText = _virtualLab.FormatLifecycleLog();
     }
 
     private void UpdateTelemetryAndDiagnostics()
     {
-        var loop = _loopMetrics.GetSnapshot();
+        var ui = _uiRefreshMetrics.GetSnapshot();
+        var engine = _session.IsRealRoutingActive
+            ? _session.GetRealRoutingMetrics()
+            : _session.GetPreviewMetrics();
+
+        EngineMetricsSummary =
+            $"Motor [{engine.State}]: {engine.CycleFrequencyHz:F1} Hz | Ciclos: {engine.ProcessedCycles} | Frames: {engine.ProcessedFrames} | Drop: {engine.DroppedEvents} | Err: {engine.ErrorCount} | Retry: {engine.RetryCount} | NeutFail: {engine.NeutralizeFailures}\n" +
+            $"Interno (NO E2E): IN p50={engine.InputReceive.P50Ms:F2}/p95={engine.InputReceive.P95Ms:F2} ms | PROF p95={engine.ProfileProcess.P95Ms:F2} ms | SINK p95={engine.SinkSubmit.P95Ms:F2} ms | TOTAL p50={engine.TotalInternal.P50Ms:F2} p95={engine.TotalInternal.P95Ms:F2} p99={engine.TotalInternal.P99Ms:F2} max={engine.TotalInternal.MaxMs:F2} ms";
+
         switch (ActiveMode)
         {
             case CaptureMode.GameInputV4:
-                var gi = _gameInputSource.GetChangeMetrics();
+                var gi = _session.GetGameInputChangeMetrics();
                 TelemetrySummary =
-                    $"UI Poll: {loop.FrequencyHz:F1} Hz (p95 {loop.P95IntervalMs:F2} ms) | GameInput Cambios (NO E2E): n={gi.TotalSamples} {gi.FrequencyHz:F1} Hz avg {gi.AverageIntervalMs:F2} p50 {gi.P50IntervalMs:F2} p95 {gi.P95IntervalMs:F2} p99 {gi.P99IntervalMs:F2} max {gi.MaxIntervalMs:F2} ms | Desc: {_gameInputSource.DisconnectCount} Recon: {_gameInputSource.ReconnectCount}";
+                    $"UI Refresh: {ui.FrequencyHz:F1} Hz ({_uiRefreshIntervalMs} ms) | GameInput (cb={_session.IsGameInputReadingCallbackActive}, n_cb={_session.GameInputCallbackReadings}): n={gi.TotalSamples} {gi.FrequencyHz:F1} Hz p50={gi.P50IntervalMs:F2} p95={gi.P95IntervalMs:F2} p99={gi.P99IntervalMs:F2} max={gi.MaxIntervalMs:F2} ms | Desc: {_session.GameInputDisconnectCount} Recon: {_session.GameInputReconnectCount}";
                 break;
 
             case CaptureMode.DirectHid:
-                var hid = _directHidSource.GetAggregateMetrics();
+                var hid = _session.GetDirectHidAggregateMetrics();
                 TelemetrySummary =
-                    $"UI Poll: {loop.FrequencyHz:F1} Hz (p95 {loop.P95IntervalMs:F2} ms) | HID Read (NO E2E): n={hid.TotalSamples} {hid.FrequencyHz:F1} Hz avg {hid.AverageIntervalMs:F2} p50 {hid.P50IntervalMs:F2} p95 {hid.P95IntervalMs:F2} p99 {hid.P99IntervalMs:F2} max {hid.MaxIntervalMs:F2} ms | Desc: {_directHidSource.DisconnectCount} Recon: {_directHidSource.ReconnectCount}";
+                    $"UI Refresh: {ui.FrequencyHz:F1} Hz ({_uiRefreshIntervalMs} ms) | HID Read (NO E2E): n={hid.TotalSamples} {hid.FrequencyHz:F1} Hz p50={hid.P50IntervalMs:F2} p95={hid.P95IntervalMs:F2} p99={hid.P99IntervalMs:F2} max={hid.MaxIntervalMs:F2} ms | Desc: {_session.DirectHidDisconnectCount} Recon: {_session.DirectHidReconnectCount}";
                 break;
 
             default:
                 TelemetrySummary =
-                    $"Ciclo Simulado (NO E2E): {loop.FrequencyHz:F1} Hz avg {loop.AverageIntervalMs:F2} ms p95 {loop.P95IntervalMs:F2} ms p99 {loop.P99IntervalMs:F2} ms max {loop.MaxIntervalMs:F2} ms";
+                    $"UI Refresh: {ui.FrequencyHz:F1} Hz ({_uiRefreshIntervalMs} ms) | Motor Simulado independiente: {engine.CycleFrequencyHz:F1} Hz | TOTAL p95={engine.TotalInternal.P95Ms:F2} ms";
                 break;
         }
 
-        var slots = _xinputProbe.ReadAllSlots();
+        var slots = _session.ReadXInputSlots();
         var active = slots.Where(s => s.IsConnected).Select(s => $"S{s.SlotIndex}(pkt:{s.PacketNumber})").ToArray();
         XInputDiagnostics = active.Length == 0
             ? "XInput (diagnóstico sin vincular a PnP): 0/4 conectados"
@@ -1626,21 +1773,21 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         IsRunning = !IsRunning;
         if (IsRunning)
         {
-            _timer.Start();
-            StatusMessage = "Captura/vista previa activa.";
+            _ = _session.StartPreviewEngineAsync();
+            StatusMessage = "Motor de procesamiento en segundo plano activo.";
         }
         else
         {
-            _timer.Stop();
-            StatusMessage = "Captura/vista previa en pausa.";
+            _ = _session.StopPreviewEngineAsync();
+            StatusMessage = "Motor de procesamiento en pausa.";
         }
     }
 
     private void RescanPnP()
     {
-        _directHidSource.RequestRescan();
+        _session.RequestPnPRescan();
         StatusMessage = "Reescaneo PnP solicitado.";
-        _ = StepAsync();
+        RefreshUiFromSnapshot();
     }
 
     private void ToggleDisconnect(int slotIndex)
@@ -1651,17 +1798,16 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        var currentlyConnected = _simulatedSource.IsConnected(slotIndex);
-        _simulatedSource.SetConnected(slotIndex, !currentlyConnected);
-        StatusMessage = !currentlyConnected
+        var nowConnected = _session.ToggleSimulatedDisconnect(slotIndex);
+        StatusMessage = nowConnected
             ? $"Mando {slotIndex + 1} reconectado (simulado)."
             : $"Mando {slotIndex + 1} desconectado: salida virtual neutralizada.";
-        _ = StepAsync();
+        RefreshUiFromSnapshot();
     }
 
     private async Task NeutralizeAllAsync()
     {
-        await _coordinator.NeutralizeAllAsync(_modeCts.Token);
+        await _session.NeutralizePreviewAllAsync();
         OnPropertyChanged(nameof(NeutralizeCount));
         StatusMessage = "Todas las salidas en vista previa fueron neutralizadas.";
     }
@@ -1669,11 +1815,6 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public void Dispose()
     {
         _timer.Stop();
-        _modeCts.Cancel();
-        _virtualSink.NeutralizeAllAsync(CancellationToken.None).GetAwaiter().GetResult();
-        _experimentalViGEmSink.Dispose();
-        _gameInputSource.Dispose();
-        _directHidSource.Dispose();
-        _modeCts.Dispose();
+        _session.Dispose();
     }
 }

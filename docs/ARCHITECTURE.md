@@ -45,6 +45,12 @@ flowchart TB
 4. **Neutralización ante desconexiones:** `RemappingCoordinator` llama a `IVirtualGamepadSink.NeutralizeAsync` tanto si un mando reporta `IsConnected == false` como si desaparece del siguiente snapshot.
 5. **Separación entrada/salida:** cada salida virtual usa identificador lógico `virtual:{PersistentKey}` independiente de la estructura de entrada.
 
-## 5. Estado frente a adaptadores reales
+## 5. Motor desacoplado y enrutamiento experimental (Sprints 3.2 y 4.0)
 
-No existe aún ningún adaptador real de captura (XInput/GameInput/HID), emulación virtual (ViGEmBus/VIIPER) ni aislamiento (HidHide). La elección definitiva del backend queda diferida hasta completar las PoCs de los Gates A–E.
+- **`RemappingEngineService`** ejecuta el bucle de procesamiento en segundo plano (`TaskCreationOptions.LongRunning`), completamente independiente del `DispatcherTimer` de WPF, y publica snapshots inmutables mediante `SnapshotPublisher`.
+- **`RemappingCoordinator`** aplica neutralización transaccional con reintentos acotados (`MaxNeutralizeRetries = 3`), serialización con `SemaphoreSlim`, manejo explícito de `CaptureReadStatus` (`Valid`, `Idle`, `TransientError`, `PersistentError`, `Disconnected`, `Recovered`) y exclusión de virtuales propios (`RegisterOwnedVirtualDevice`).
+- **`GameInputV4PhysicalCaptureSource`** utiliza `RegisterReadingCallback` (`vtbl[7]`) de `GameInput v4` con cola acotada por dispositivo (`256` eventos) para preservar el orden temporal de pulsaciones rápidas.
+- **`CaptureSessionService`** coordina el modo vista previa y el enrutamiento real experimental (`GameInput v4 → PnP → RemappingCoordinator → ViGEmVirtualGamepadSink`) asegurando un único consumidor activo y parada de emergencia idempotente.
+- La selección definitiva del backend virtual (`ViGEmBus` vs `VIIPER`) y el aislamiento físico (`HidHide`) siguen pendientes hasta aprobar los Gates A–E.
+
+Ver también [`ADR-005`](adr/ADR-005-ENGINE-LIFECYCLE.md), [`ADR-006`](adr/ADR-006-REAL-ROUTING.md) y [`GATE_C_ROUTING_AND_ISOLATION.md`](reviews/GATE_C_ROUTING_AND_ISOLATION.md).

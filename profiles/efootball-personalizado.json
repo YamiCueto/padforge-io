@@ -4,14 +4,6 @@
   "targetDeviceKey": "",
   "buttonRules": [
     {
-      "source": "LeftShoulder",
-      "target": "RightShoulder"
-    },
-    {
-      "source": "RightShoulder",
-      "target": "LeftShoulder"
-    },
-    {
       "source": "X",
       "target": "Y"
     },

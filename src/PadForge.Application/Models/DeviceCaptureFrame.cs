@@ -6,4 +6,7 @@ public sealed record DeviceCaptureFrame(
     DeviceDescriptor Descriptor,
     GamepadState State,
     bool IsConnected,
-    long TimestampTicks);
+    long TimestampTicks,
+    CaptureReadStatus ReadStatus = CaptureReadStatus.Valid,
+    string? DiagnosticError = null,
+    int ErrorHResult = 0);

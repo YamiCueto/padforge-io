@@ -33,9 +33,9 @@ Ubicación: `src/PadForge.Domain/ControllerLayoutCatalog.cs` y `src/PadForge.Des
 | `Back` | `Back` | `Share` | `−` | `Select` |
 | `Start` | `Start` | `Options` | `+` | `Start` |
 
-## 3. Interacción y zonas vectoriales
+## 3. Interacción y renderizado híbrido (actualizado Sprint 3.1 / 3.2)
 
-- `ControllerCanvasControl` renderiza todas las geometrías dentro de un `Viewbox` (`640×390`) escalable sin pérdida desde `1366×768` hasta 4K y DPI `100%–200%`.
-- Las 16 zonas (`A`, `B`, `X`, `Y`, `LB`, `RB`, `LT`, `RT`, `LS`, `RS`, `Back`, `Start`, `DPadUp`, `DPadDown`, `DPadLeft`, `DPadRight`) son interactivas de forma independiente.
-- Los gatillos (`LT`/`RT` o `L2`/`R2`) rellenan progresivamente su barra horizontal (`0–255`).
-- Los joysticks (`LS`/`RS` o `L3`/`R3`) se desplazan en vivo mediante `TranslateTransform` sin reconstruir el árbol visual.
+- `ControllerArtworkControl` combina las 6 ilustraciones PNG transparentes (`1536×1024`) y `anchors.json` dentro de un `Viewbox` compartido (`Image` + `Canvas`), conservando las 7 entradas lógicas en `ControllerLayoutCatalog`.
+- `ControllerLayoutCatalog.GetShortSymbol` provee símbolos cortos consistentes (`×`, `○`, `□`, `△`, `A`, `B`, `X`, `Y`, `B1`–`B4`, `ZL`, `ZR`, etc.) para el editor y la galería `3×2`.
+- Los controles de hombros, gatillos (`LT`/`RT` progresivos `0–255`) y botones auxiliares (`Back`/`Start`, `Share`/`Options`, `−`/`+`) son independientes y clicables.
+- El perfil editable `efootball-personalizado` inicia con intercambio exclusivo `X ↔ Y` (`Cuadrado → Y`, `Triángulo → X`), dejando `A`, `B`, `LB`, `RB`, `LT`, `RT`, sticks, cruceta, `Start`, `Back`, `LS` y `RS` sin cambios.

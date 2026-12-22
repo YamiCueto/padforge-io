@@ -19,8 +19,6 @@ public static class DefaultProfilesFactory
             "eFootball personalizado",
             string.Empty,
             [
-                new ButtonMappingRule(GamepadButtons.LeftShoulder, GamepadButtons.RightShoulder),
-                new ButtonMappingRule(GamepadButtons.RightShoulder, GamepadButtons.LeftShoulder),
                 new ButtonMappingRule(GamepadButtons.X, GamepadButtons.Y),
                 new ButtonMappingRule(GamepadButtons.Y, GamepadButtons.X)
             ],

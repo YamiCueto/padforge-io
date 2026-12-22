@@ -3,25 +3,41 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
   <ScrollViewer VerticalScrollBarVisibility="Auto">
     <StackPanel Margin="28,22">
-      <TextBlock Text="Diagnóstico técnico" FontSize="28" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" />
-      <TextBlock Text="Herramientas de bajo nivel aisladas de la experiencia principal: enumeración PnP, telemetría y laboratorio experimental ViGEmBus." Style="{StaticResource BodyTextStyle}" Margin="0,4,0,16" />
+      <Grid Margin="0,0,0,16">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="*" />
+          <ColumnDefinition Width="Auto" />
+        </Grid.ColumnDefinitions>
+        <StackPanel Grid.Column="0">
+          <TextBlock Text="Diagnóstico técnico" FontSize="28" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" />
+          <TextBlock Text="Motor en segundo plano, enumeración PnP, telemetría y laboratorio experimental ViGEmBus." Style="{StaticResource BodyTextStyle}" Margin="0,4,0,0" />
+        </StackPanel>
+        <Button Grid.Column="1"
+                Style="{StaticResource DangerButtonStyle}"
+                Content="PARADA DE EMERGENCIA"
+                FontWeight="Bold"
+                Padding="18,10"
+                VerticalAlignment="Center"
+                Command="{Binding EmergencyStopCommand}" />
+      </Grid>
 
       <WrapPanel Margin="0,0,0,14">
         <Button Style="{StaticResource SecondaryButtonStyle}" Content="Modo Simulado" Margin="0,0,8,8" Command="{Binding SelectSimulatedModeCommand}" />
         <Button Style="{StaticResource SecondaryButtonStyle}" Content="GameInput v4" Margin="0,0,8,8" Command="{Binding SelectGameInputModeCommand}" />
         <Button Style="{StaticResource SecondaryButtonStyle}" Content="Direct HID (limitado)" Margin="0,0,8,8" Command="{Binding SelectDirectHidModeCommand}" />
-        <Button Style="{StaticResource SecondaryButtonStyle}" Content="Pausar / Reanudar" Margin="0,0,8,8" Command="{Binding ToggleSimulationCommand}" />
+        <Button Style="{StaticResource SecondaryButtonStyle}" Content="Pausar / Reanudar motor" Margin="0,0,8,8" Command="{Binding ToggleSimulationCommand}" />
         <Button Style="{StaticResource SecondaryButtonStyle}" Content="Reescanear PnP" Margin="0,0,8,8" Command="{Binding RescanPnPCommand}" />
         <Button Style="{StaticResource SecondaryButtonStyle}" Content="Desc/Con M1 (Sim)" Margin="0,0,8,8" Command="{Binding ToggleDisconnectController1Command}" />
         <Button Style="{StaticResource SecondaryButtonStyle}" Content="Desc/Con M2 (Sim)" Margin="0,0,8,8" Command="{Binding ToggleDisconnectController2Command}" />
-        <Button Style="{StaticResource SecondaryButtonStyle}" Content="Neutralizar salidas" Margin="0,0,8,8" Command="{Binding NeutralizeAllCommand}" />
+        <Button Style="{StaticResource SecondaryButtonStyle}" Content="Neutralizar vista previa" Margin="0,0,8,8" Command="{Binding NeutralizeAllCommand}" />
       </WrapPanel>
 
       <Border Style="{StaticResource CardStyle}" Margin="0,0,0,14">
         <StackPanel>
-          <TextBlock Text="Telemetría y estado XInput" Style="{StaticResource SectionTitleStyle}" Margin="0,0,0,6" />
-          <TextBlock Text="{Binding TelemetrySummary}" FontFamily="{StaticResource MonoFont}" FontSize="12" Foreground="{StaticResource TextPrimaryBrush}" TextWrapping="Wrap" />
-          <TextBlock FontFamily="{StaticResource MonoFont}" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,4,0,0" TextWrapping="Wrap">
+          <TextBlock Text="Telemetría del motor y estado XInput" Style="{StaticResource SectionTitleStyle}" Margin="0,0,0,6" />
+          <TextBlock Text="{Binding EngineMetricsSummary}" FontFamily="{StaticResource MonoFont}" FontSize="11.5" Foreground="{StaticResource AccentHoverBrush}" TextWrapping="Wrap" Margin="0,0,0,6" />
+          <TextBlock Text="{Binding TelemetrySummary}" FontFamily="{StaticResource MonoFont}" FontSize="11.5" Foreground="{StaticResource TextPrimaryBrush}" TextWrapping="Wrap" />
+          <TextBlock FontFamily="{StaticResource MonoFont}" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,4,0,0" TextWrapping="Wrap">
             <Run Text="{Binding XInputDiagnostics, Mode=OneWay}" />
             <Run Text="  |  " />
             <Run Text="{Binding RejectedSummary, Mode=OneWay}" />
@@ -31,13 +47,80 @@
         </StackPanel>
       </Border>
 
+      <Border Style="{StaticResource CardStyle}" BorderBrush="{StaticResource AccentBrush}" Margin="0,0,0,14">
+        <StackPanel>
+          <TextBlock Text="ENRUTAMIENTO REAL EXPERIMENTAL" Style="{StaticResource SectionTitleStyle}" Foreground="{StaticResource AccentHoverBrush}" Margin="0,0,0,8" />
+
+          <Border Background="{StaticResource WarningSoftBrush}" BorderBrush="{StaticResource WarningBrush}" BorderThickness="1" CornerRadius="8" Padding="10,7" Margin="0,0,0,12">
+            <TextBlock Text="{Binding PhysicalIsolationWarning}" FontSize="12" Foreground="#FCD34D" FontWeight="SemiBold" TextWrapping="Wrap" />
+          </Border>
+
+          <Grid Margin="0,0,0,10">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="120" />
+              <ColumnDefinition Width="*" />
+              <ColumnDefinition Width="*" />
+              <ColumnDefinition Width="170" />
+            </Grid.ColumnDefinitions>
+
+            <StackPanel Grid.Column="0" Margin="0,0,10,0">
+              <TextBlock Text="Rutas" Style="{StaticResource CaptionTextStyle}" Margin="0,0,0,4" />
+              <ComboBox ItemsSource="{Binding RouteCountOptions}" SelectedItem="{Binding RealRouteCount, Mode=TwoWay}" />
+            </StackPanel>
+
+            <StackPanel Grid.Column="1" Margin="0,0,10,0">
+              <TextBlock Text="Mando físico (Ruta 1)" Style="{StaticResource CaptionTextStyle}" Margin="0,0,0,4" />
+              <ComboBox ItemsSource="{Binding Controllers}" SelectedItem="{Binding RealRouteController1, Mode=TwoWay}" />
+            </StackPanel>
+
+            <StackPanel Grid.Column="2" Margin="0,0,10,0">
+              <TextBlock Text="Perfil (Ruta 1)" Style="{StaticResource CaptionTextStyle}" Margin="0,0,0,4" />
+              <ComboBox ItemsSource="{Binding Profiles}" SelectedItem="{Binding RealRouteProfile1, Mode=TwoWay}" />
+            </StackPanel>
+
+            <StackPanel Grid.Column="3">
+              <TextBlock Text="Atajo emergencia" Style="{StaticResource CaptionTextStyle}" Margin="0,0,0,4" />
+              <TextBox Text="{Binding EmergencyHotkeyText, UpdateSourceTrigger=PropertyChanged}" FontFamily="{StaticResource MonoFont}" FontSize="11.5" />
+            </StackPanel>
+          </Grid>
+
+          <Grid Margin="0,0,0,12" Visibility="{Binding IsSecondRouteEnabled, Converter={StaticResource BoolToVis}}">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="120" />
+              <ColumnDefinition Width="*" />
+              <ColumnDefinition Width="*" />
+              <ColumnDefinition Width="170" />
+            </Grid.ColumnDefinitions>
+            <StackPanel Grid.Column="1" Margin="0,0,10,0">
+              <TextBlock Text="Mando físico (Ruta 2)" Style="{StaticResource CaptionTextStyle}" Margin="0,0,0,4" />
+              <ComboBox ItemsSource="{Binding Controllers}" SelectedItem="{Binding RealRouteController2, Mode=TwoWay}" />
+            </StackPanel>
+            <StackPanel Grid.Column="2" Margin="0,0,10,0">
+              <TextBlock Text="Perfil (Ruta 2)" Style="{StaticResource CaptionTextStyle}" Margin="0,0,0,4" />
+              <ComboBox ItemsSource="{Binding Profiles}" SelectedItem="{Binding RealRouteProfile2, Mode=TwoWay}" />
+            </StackPanel>
+          </Grid>
+
+          <WrapPanel Margin="0,0,0,8">
+            <Button Style="{StaticResource PrimaryButtonStyle}" Content="Iniciar enrutamiento real" Margin="0,0,8,6" Command="{Binding StartRealRoutingCommand}" />
+            <Button Style="{StaticResource SecondaryButtonStyle}" Content="Detener enrutamiento" Margin="0,0,8,6" Command="{Binding StopRealRoutingCommand}" />
+            <Button Style="{StaticResource SecondaryButtonStyle}" Content="Neutralizar todas" Margin="0,0,8,6" Command="{Binding NeutralizeRealVirtualsCommand}" />
+            <Button Style="{StaticResource DangerButtonStyle}" Content="Eliminar virtuales" Margin="0,0,8,6" Command="{Binding RemoveRealVirtualsCommand}" />
+          </WrapPanel>
+
+          <TextBlock Text="{Binding RealRoutingStatus}" FontFamily="{StaticResource MonoFont}" FontSize="12" Foreground="#C4B5FD" TextWrapping="Wrap" Margin="0,2,0,4" />
+          <TextBlock Text="{Binding RealRoute1Summary}" FontFamily="{StaticResource MonoFont}" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap" />
+          <TextBlock Text="{Binding RealRoute2Summary}" FontFamily="{StaticResource MonoFont}" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,2,0,0" />
+        </StackPanel>
+      </Border>
+
       <Border Style="{StaticResource CardStyle}" BorderBrush="{StaticResource WarningBrush}" Margin="0,0,0,14">
         <StackPanel>
-          <TextBlock Text="Laboratorio experimental ViGEmBus (aislado — no vinculado a entrada física)" Style="{StaticResource SectionTitleStyle}" Foreground="#FCD34D" Margin="0,0,0,8" />
+          <TextBlock Text="Laboratorio sintético ViGEmBus (sin entrada física)" Style="{StaticResource SectionTitleStyle}" Foreground="#FCD34D" Margin="0,0,0,8" />
           <WrapPanel Margin="0,0,0,8">
             <Button Style="{StaticResource SecondaryButtonStyle}" Content="Crear Virtual 1" Margin="0,0,8,6" Command="{Binding CreateVirtual1Command}" />
             <Button Style="{StaticResource SecondaryButtonStyle}" Content="Crear Virtual 2" Margin="0,0,8,6" Command="{Binding CreateVirtual2Command}" />
-            <Button Style="{StaticResource PrimaryButtonStyle}" Content="Emitir test sintético" Margin="0,0,8,6" Command="{Binding EmitSyntheticVirtualTestCommand}" />
+            <Button Style="{StaticResource SecondaryButtonStyle}" Content="Emitir test sintético" Margin="0,0,8,6" Command="{Binding EmitSyntheticVirtualTestCommand}" />
             <Button Style="{StaticResource SecondaryButtonStyle}" Content="Neutralizar virtuales" Margin="0,0,8,6" Command="{Binding NeutralizeVirtualsCommand}" />
             <Button Style="{StaticResource DangerButtonStyle}" Content="Eliminar virtuales" Margin="0,0,8,6" Command="{Binding RemoveVirtualsCommand}" />
           </WrapPanel>

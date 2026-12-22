@@ -1,6 +1,7 @@
 using System.IO;
 using System.Windows;
 using PadForge.Application.Services;
+using PadForge.Desktop.Services;
 using PadForge.Desktop.ViewModels;
 using PadForge.Infrastructure.Identity;
 using PadForge.Infrastructure.Persistence;
