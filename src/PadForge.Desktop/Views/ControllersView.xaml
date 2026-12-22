@@ -1,0 +1,41 @@
+<UserControl x:Class="PadForge.Desktop.Views.ControllersView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:PadForge.Desktop.Controls">
+  <ScrollViewer VerticalScrollBarVisibility="Auto">
+    <StackPanel Margin="28,22">
+      <Grid Margin="0,0,0,18">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="*" />
+          <ColumnDefinition Width="Auto" />
+        </Grid.ColumnDefinitions>
+        <StackPanel Grid.Column="0">
+          <TextBlock Text="Mis mandos" FontSize="28" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" />
+          <TextBlock Text="Pulsa cualquier botón físico para resaltar el mando correspondiente." FontSize="14" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,4,0,0" />
+        </StackPanel>
+        <Button Grid.Column="1" Style="{StaticResource SecondaryButtonStyle}" Content="Elegir plantilla" VerticalAlignment="Center" Command="{Binding NavigateCommand}" CommandParameter="Templates" />
+      </Grid>
+
+      <Border Style="{StaticResource CardStyle}" Visibility="{Binding HasNoControllers, Converter={StaticResource BoolToVis}}" Padding="44" Margin="0,18,0,0">
+        <StackPanel HorizontalAlignment="Center">
+          <TextBlock Text="No hay mandos conectados" FontSize="20" FontWeight="SemiBold" HorizontalAlignment="Center" />
+          <TextBlock Text="Conecta un mando por USB o cambia al modo Simulado en la barra superior." Style="{StaticResource BodyTextStyle}" HorizontalAlignment="Center" Margin="0,8,0,18" />
+          <Button Style="{StaticResource PrimaryButtonStyle}" Content="Usar modo Simulado" HorizontalAlignment="Center" Command="{Binding SelectSimulatedModeCommand}" />
+        </StackPanel>
+      </Border>
+
+      <ItemsControl ItemsSource="{Binding Controllers}">
+        <ItemsControl.ItemsPanel>
+          <ItemsPanelTemplate>
+            <UniformGrid Columns="2" />
+          </ItemsPanelTemplate>
+        </ItemsControl.ItemsPanel>
+        <ItemsControl.ItemTemplate>
+          <DataTemplate>
+            <controls:ControllerCard />
+          </DataTemplate>
+        </ItemsControl.ItemTemplate>
+      </ItemsControl>
+    </StackPanel>
+  </ScrollViewer>
+</UserControl>

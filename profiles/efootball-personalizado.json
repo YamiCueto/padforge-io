@@ -1,0 +1,24 @@
+{
+  "profileId": "efootball-personalizado",
+  "name": "eFootball personalizado",
+  "targetDeviceKey": "",
+  "buttonRules": [
+    {
+      "source": "LeftShoulder",
+      "target": "RightShoulder"
+    },
+    {
+      "source": "RightShoulder",
+      "target": "LeftShoulder"
+    },
+    {
+      "source": "X",
+      "target": "Y"
+    },
+    {
+      "source": "Y",
+      "target": "X"
+    }
+  ],
+  "triggerRules": []
+}

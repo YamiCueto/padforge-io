@@ -1,0 +1,24 @@
+{
+  "profileId": "predeterminado",
+  "name": "Predeterminado",
+  "targetDeviceKey": "",
+  "buttonRules": [
+    {
+      "source": "B",
+      "target": "A"
+    },
+    {
+      "source": "A",
+      "target": "B"
+    },
+    {
+      "source": "X",
+      "target": "Y"
+    },
+    {
+      "source": "Y",
+      "target": "X"
+    }
+  ],
+  "triggerRules": []
+}

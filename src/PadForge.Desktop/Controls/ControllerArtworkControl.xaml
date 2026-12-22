@@ -1,0 +1,61 @@
+<UserControl x:Class="PadForge.Desktop.Controls.ControllerArtworkControl"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <Grid>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="*" />
+    </Grid.RowDefinitions>
+
+    <Grid x:Name="ShoulderBar" Grid.Row="0" HorizontalAlignment="Center" Margin="0,0,0,6">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="Auto" />
+        <ColumnDefinition Width="Auto" />
+        <ColumnDefinition Width="28" />
+        <ColumnDefinition Width="Auto" />
+        <ColumnDefinition Width="Auto" />
+        <ColumnDefinition Width="28" />
+        <ColumnDefinition Width="Auto" />
+        <ColumnDefinition Width="Auto" />
+      </Grid.ColumnDefinitions>
+
+      <Border x:Name="ZoneLT" Grid.Column="0" Width="74" Height="28" Margin="0,0,6,0" CornerRadius="8" Background="#17162A" BorderBrush="#35315A" BorderThickness="1.5" Cursor="Hand" Tag="LeftTrigger" MouseLeftButtonDown="OnAuxClick">
+        <Grid ClipToBounds="True">
+          <Border x:Name="FillLT" HorizontalAlignment="Left" Width="0" Background="{StaticResource AccentBrush}" CornerRadius="6" Opacity="0.82" />
+          <TextBlock x:Name="LabelLT" Text="LT" FontSize="11" FontWeight="SemiBold" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
+        </Grid>
+      </Border>
+      <Border x:Name="ZoneLB" Grid.Column="1" Width="62" Height="28" CornerRadius="8" Background="#17162A" BorderBrush="#35315A" BorderThickness="1.5" Cursor="Hand" Tag="LeftShoulder" MouseLeftButtonDown="OnAuxClick">
+        <TextBlock x:Name="LabelLB" Text="LB" FontSize="11" FontWeight="SemiBold" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
+      </Border>
+
+      <Border x:Name="ZoneBack" Grid.Column="3" Width="56" Height="24" Margin="0,0,6,0" CornerRadius="12" Background="#17162A" BorderBrush="#35315A" BorderThickness="1.3" Cursor="Hand" Tag="Back" MouseLeftButtonDown="OnAuxClick">
+        <TextBlock x:Name="LabelBack" Text="Back" FontSize="10" FontWeight="Medium" Foreground="{StaticResource TextSecondaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+      </Border>
+      <Border x:Name="ZoneStart" Grid.Column="4" Width="56" Height="24" CornerRadius="12" Background="#17162A" BorderBrush="#35315A" BorderThickness="1.3" Cursor="Hand" Tag="Start" MouseLeftButtonDown="OnAuxClick">
+        <TextBlock x:Name="LabelStart" Text="Start" FontSize="10" FontWeight="Medium" Foreground="{StaticResource TextSecondaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+      </Border>
+
+      <Border x:Name="ZoneRB" Grid.Column="6" Width="62" Height="28" Margin="0,0,6,0" CornerRadius="8" Background="#17162A" BorderBrush="#35315A" BorderThickness="1.5" Cursor="Hand" Tag="RightShoulder" MouseLeftButtonDown="OnAuxClick">
+        <TextBlock x:Name="LabelRB" Text="RB" FontSize="11" FontWeight="SemiBold" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
+      </Border>
+      <Border x:Name="ZoneRT" Grid.Column="7" Width="74" Height="28" CornerRadius="8" Background="#17162A" BorderBrush="#35315A" BorderThickness="1.5" Cursor="Hand" Tag="RightTrigger" MouseLeftButtonDown="OnAuxClick">
+        <Grid ClipToBounds="True">
+          <Border x:Name="FillRT" HorizontalAlignment="Left" Width="0" Background="{StaticResource AccentBrush}" CornerRadius="6" Opacity="0.82" />
+          <TextBlock x:Name="LabelRT" Text="RT" FontSize="11" FontWeight="SemiBold" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
+        </Grid>
+      </Border>
+    </Grid>
+
+    <Viewbox Grid.Row="1" Stretch="Uniform">
+      <Grid Width="1536" Height="1024">
+        <Image x:Name="ArtworkImage"
+               Width="1536"
+               Height="1024"
+               Stretch="Uniform"
+               RenderOptions.BitmapScalingMode="HighQuality" />
+        <Canvas x:Name="OverlayCanvas" Width="1536" Height="1024" Background="Transparent" />
+      </Grid>
+    </Viewbox>
+  </Grid>
+</UserControl>

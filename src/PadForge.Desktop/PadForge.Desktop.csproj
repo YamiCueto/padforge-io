@@ -10,6 +10,10 @@
     <AssemblyName>PadForge.Desktop</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
+    <Resource Include="Assets\Controllers\*.png" />
+    <Resource Include="Assets\Controllers\anchors.json" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\PadForge.Application\PadForge.Application.csproj" />
     <ProjectReference Include="..\PadForge.Infrastructure\PadForge.Infrastructure.csproj" />
     <ProjectReference Include="..\PadForge.Domain\PadForge.Domain.csproj" />

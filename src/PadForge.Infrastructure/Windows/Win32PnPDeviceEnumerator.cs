@@ -86,12 +86,15 @@ public sealed partial class Win32PnPDeviceEnumerator
         var ancestors = new List<string>();
         var current = devInst;
         var parentInstanceId = string.Empty;
-        var locationPath = string.Empty;
+        var ownLocationList = GetStringListProperty(devInst, KeyLocationPaths);
+        var locationPath = ownLocationList.Count > 0 ? ownLocationList[0] : string.Empty;
         var driverInfPath = GetStringProperty(devInst, KeyDriverInfPath);
         var enumeratorName = GetStringProperty(devInst, KeyEnumeratorName);
         var busReportedDesc = GetStringProperty(devInst, KeyBusReportedDesc);
         var containerId = GetGuidProperty(devInst, KeyContainerId);
-        var serialNumber = string.Empty;
+        var serialNumber = IsUsbRootDeviceNode(instanceId)
+            ? ExtractUsbSerialFromInstanceId(instanceId)
+            : string.Empty;
 
         for (var depth = 0; depth < 12; depth++)
         {
@@ -142,15 +145,6 @@ public sealed partial class Win32PnPDeviceEnumerator
             }
 
             current = parentInst;
-        }
-
-        if (string.IsNullOrWhiteSpace(locationPath))
-        {
-            var ownLocations = GetStringListProperty(devInst, KeyLocationPaths);
-            if (ownLocations.Count > 0)
-            {
-                locationPath = ownLocations[0];
-            }
         }
 
         var (vid, pid) = ExtractVidPid(instanceId);

@@ -12,6 +12,7 @@ public sealed class RemappingCoordinator
     private readonly IVirtualGamepadSink _virtualSink;
     private readonly Dictionary<string, MappingProfile> _profiles = new(StringComparer.Ordinal);
     private readonly HashSet<string> _activeVirtualDeviceIds = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _neutralizedVirtualDeviceIds = new(StringComparer.Ordinal);
 
     public RemappingCoordinator(
         IInputCaptureSource captureSource,
@@ -79,7 +80,7 @@ public sealed class RemappingCoordinator
 
             if (!frame.IsConnected)
             {
-                if (_activeVirtualDeviceIds.Contains(virtualId))
+                if (_activeVirtualDeviceIds.Contains(virtualId) && _neutralizedVirtualDeviceIds.Add(virtualId))
                 {
                     await _virtualSink.NeutralizeAsync(virtualId, cancellationToken).ConfigureAwait(false);
                 }
@@ -100,6 +101,7 @@ public sealed class RemappingCoordinator
 
             await _virtualSink.EnsureCreatedAsync(virtualId, cancellationToken).ConfigureAwait(false);
             _activeVirtualDeviceIds.Add(virtualId);
+            _neutralizedVirtualDeviceIds.Remove(virtualId);
 
             var activeProfile = _profiles.TryGetValue(identity.PersistentKey, out var configured)
                 ? configured
@@ -125,7 +127,7 @@ public sealed class RemappingCoordinator
                 ? virtualId["virtual:".Length..]
                 : virtualId;
 
-            if (!seenPhysicalKeys.Contains(physicalKey))
+            if (!seenPhysicalKeys.Contains(physicalKey) && _neutralizedVirtualDeviceIds.Add(virtualId))
             {
                 await _virtualSink.NeutralizeAsync(virtualId, cancellationToken).ConfigureAwait(false);
             }
@@ -136,6 +138,11 @@ public sealed class RemappingCoordinator
 
     public async Task NeutralizeAllAsync(CancellationToken cancellationToken)
     {
+        foreach (var virtualId in _activeVirtualDeviceIds)
+        {
+            _neutralizedVirtualDeviceIds.Add(virtualId);
+        }
+
         await _virtualSink.NeutralizeAllAsync(cancellationToken).ConfigureAwait(false);
     }
 

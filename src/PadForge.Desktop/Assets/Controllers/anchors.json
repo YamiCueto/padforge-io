@@ -1,0 +1,186 @@
+{
+  "width": 1536,
+  "height": 1024,
+  "models": {
+    "xbox-360.png": {
+      "north": [
+        1180,
+        185
+      ],
+      "east": [
+        1284,
+        293
+      ],
+      "south": [
+        1180,
+        400
+      ],
+      "west": [
+        1074,
+        291
+      ],
+      "leftStick": [
+        368,
+        289
+      ],
+      "rightStick": [
+        963,
+        539
+      ],
+      "dpadCenter": [
+        557,
+        542
+      ]
+    },
+    "dualshock-4.png": {
+      "north": [
+        1249,
+        220
+      ],
+      "east": [
+        1361,
+        336
+      ],
+      "south": [
+        1251,
+        451
+      ],
+      "west": [
+        1136,
+        336
+      ],
+      "leftStick": [
+        530,
+        551
+      ],
+      "rightStick": [
+        1011,
+        551
+      ],
+      "dpadCenter": [
+        298,
+        338
+      ]
+    },
+    "xbox-series.png": {
+      "north": [
+        1141,
+        228
+      ],
+      "east": [
+        1237,
+        327
+      ],
+      "south": [
+        1141,
+        428
+      ],
+      "west": [
+        1047,
+        327
+      ],
+      "leftStick": [
+        394,
+        321
+      ],
+      "rightStick": [
+        954,
+        549
+      ],
+      "dpadCenter": [
+        574,
+        558
+      ]
+    },
+    "dualsense.png": {
+      "north": [
+        1232,
+        204
+      ],
+      "east": [
+        1340,
+        312
+      ],
+      "south": [
+        1232,
+        424
+      ],
+      "west": [
+        1128,
+        312
+      ],
+      "leftStick": [
+        536,
+        520
+      ],
+      "rightStick": [
+        1000,
+        520
+      ],
+      "dpadCenter": [
+        304,
+        308
+      ]
+    },
+    "switch-pro.png": {
+      "north": [
+        1164,
+        232
+      ],
+      "east": [
+        1276,
+        332
+      ],
+      "south": [
+        1164,
+        432
+      ],
+      "west": [
+        1052,
+        332
+      ],
+      "leftStick": [
+        364,
+        316
+      ],
+      "rightStick": [
+        952,
+        556
+      ],
+      "dpadCenter": [
+        560,
+        540
+      ]
+    },
+    "generic-usb.png": {
+      "north": [
+        1237,
+        241
+      ],
+      "east": [
+        1346,
+        345
+      ],
+      "south": [
+        1237,
+        455
+      ],
+      "west": [
+        1126,
+        345
+      ],
+      "leftStick": [
+        551,
+        561
+      ],
+      "rightStick": [
+        985,
+        561
+      ],
+      "dpadCenter": [
+        307,
+        350
+      ]
+    }
+  }
+}

@@ -1,7 +1,9 @@
+using System.IO;
 using System.Windows;
 using PadForge.Application.Services;
 using PadForge.Desktop.ViewModels;
 using PadForge.Infrastructure.Identity;
+using PadForge.Infrastructure.Persistence;
 using PadForge.Infrastructure.Simulation;
 using PadForge.Infrastructure.Windows;
 
@@ -15,21 +17,32 @@ public partial class App : System.Windows.Application
     {
         base.OnStartup(e);
 
+        var profilesDir = ResolveProfilesDirectory();
+        var preferencesPath = Path.Combine(profilesDir, "state", "device-preferences.json");
+
         var simulatedSource = new SimulatedInputCaptureSource();
         var identityResolver = new PnPDeviceIdentityResolver();
         var enumerator = new Win32PnPDeviceEnumerator();
-        var physicalSource = new DirectHidPhysicalCaptureSource(enumerator, identityResolver);
+        var gameInputSource = new GameInputV4PhysicalCaptureSource(enumerator);
+        var directHidSource = new DirectHidPhysicalCaptureSource(enumerator, identityResolver);
         var mappingEngine = new DeterministicMappingEngine();
         var virtualSink = new SimulatedVirtualGamepadSink();
+        var experimentalViGEmSink = new ViGEmVirtualGamepadSink();
         var xinputProbe = new XInputDiagnosticProbe();
+        var profileStore = new JsonProfileStore(profilesDir);
+        var preferencesStore = new JsonDevicePreferencesStore(preferencesPath);
 
         _mainViewModel = new MainViewModel(
             simulatedSource,
-            physicalSource,
+            gameInputSource,
+            directHidSource,
             identityResolver,
             mappingEngine,
             virtualSink,
-            xinputProbe);
+            experimentalViGEmSink,
+            xinputProbe,
+            profileStore,
+            preferencesStore);
 
         var mainWindow = new MainWindow
         {
@@ -43,5 +56,22 @@ public partial class App : System.Windows.Application
     {
         _mainViewModel?.Dispose();
         base.OnExit(e);
+    }
+
+    private static string ResolveProfilesDirectory()
+    {
+        var current = new DirectoryInfo(AppContext.BaseDirectory);
+        for (var i = 0; i < 6 && current is not null; i++)
+        {
+            var candidate = Path.Combine(current.FullName, "profiles");
+            if (Directory.Exists(candidate))
+            {
+                return candidate;
+            }
+
+            current = current.Parent;
+        }
+
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PADFORGE-IO", "profiles");
     }
 }

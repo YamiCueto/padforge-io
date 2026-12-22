@@ -1,0 +1,11 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <CornerRadius x:Key="RadiusSmall">6</CornerRadius>
+  <CornerRadius x:Key="RadiusMedium">10</CornerRadius>
+  <CornerRadius x:Key="RadiusLarge">14</CornerRadius>
+  <CornerRadius x:Key="RadiusPill">999</CornerRadius>
+
+  <Thickness x:Key="CardPadding">18</Thickness>
+  <Thickness x:Key="PagePadding">26,22</Thickness>
+  <Thickness x:Key="ElementGap">0,0,10,0</Thickness>
+</ResourceDictionary>

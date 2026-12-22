@@ -9,4 +9,6 @@ public interface IProfileStore
     Task<MappingProfile?> LoadAsync(string profileId, CancellationToken cancellationToken);
 
     Task<IReadOnlyList<MappingProfile>> ListAsync(CancellationToken cancellationToken);
+
+    Task DeleteAsync(string profileId, CancellationToken cancellationToken);
 }

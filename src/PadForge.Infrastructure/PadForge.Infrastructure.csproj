@@ -4,7 +4,11 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Nefarius.ViGEm.Client" Version="1.21.256" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\PadForge.Application\PadForge.Application.csproj" />
     <ProjectReference Include="..\PadForge.Domain\PadForge.Domain.csproj" />

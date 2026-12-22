@@ -2,13 +2,15 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
   <Application.Resources>
-    <SolidColorBrush x:Key="BgBrush" Color="#0F141B" />
-    <SolidColorBrush x:Key="CardBrush" Color="#18212C" />
-    <SolidColorBrush x:Key="BorderBrush" Color="#2C3B4E" />
-    <SolidColorBrush x:Key="AccentBrush" Color="#3BA4FF" />
-    <SolidColorBrush x:Key="WarnBgBrush" Color="#3B2B08" />
-    <SolidColorBrush x:Key="WarnBorderBrush" Color="#D49B1A" />
-    <SolidColorBrush x:Key="TextBrush" Color="#E6EDF5" />
-    <SolidColorBrush x:Key="MutedBrush" Color="#93A4B8" />
+    <ResourceDictionary>
+      <ResourceDictionary.MergedDictionaries>
+        <ResourceDictionary Source="Theme/Colors.xaml" />
+        <ResourceDictionary Source="Theme/Typography.xaml" />
+        <ResourceDictionary Source="Theme/Spacing.xaml" />
+        <ResourceDictionary Source="Theme/Icons.xaml" />
+        <ResourceDictionary Source="Theme/Controls.xaml" />
+      </ResourceDictionary.MergedDictionaries>
+      <BooleanToVisibilityConverter x:Key="BoolToVis" />
+    </ResourceDictionary>
   </Application.Resources>
 </Application>
