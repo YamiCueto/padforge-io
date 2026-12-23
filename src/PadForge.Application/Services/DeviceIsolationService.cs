@@ -40,7 +40,7 @@ public sealed class DeviceIsolationService : IDeviceIsolation
         var entered = await _gate.WaitAsync(GateAcquireTimeout, cancellationToken).ConfigureAwait(false);
         if (!entered)
         {
-            return null;
+            throw new TimeoutException("Timeout adquiriendo bloqueo de aislamiento al consultar recuperación pendiente.");
         }
 
         try
@@ -305,6 +305,19 @@ public sealed class DeviceIsolationService : IDeviceIsolation
 
             if (activeOrPending is not null)
             {
+                foreach (var device in activeOrPending.AddedHiddenDevices)
+                {
+                    if (!activeOrPending.OriginalState.HiddenDeviceInstancePaths.Contains(device, StringComparer.OrdinalIgnoreCase)
+                        && verified.HiddenDeviceInstancePaths.Contains(device, StringComparer.OrdinalIgnoreCase))
+                    {
+                        var devErr = $"Dispositivo propio aún oculto en HidHide: {device}";
+                        if (!errors.Contains(devErr, StringComparer.OrdinalIgnoreCase))
+                        {
+                            errors.Add(devErr);
+                        }
+                    }
+                }
+
                 foreach (var app in activeOrPending.AddedApplications)
                 {
                     if (!activeOrPending.OriginalState.AllowedApplications.Contains(app, StringComparer.OrdinalIgnoreCase)
@@ -312,6 +325,11 @@ public sealed class DeviceIsolationService : IDeviceIsolation
                     {
                         errors.Add($"Aplicación propia aún registrada en HidHide: {app}");
                     }
+                }
+
+                if (activeOrPending.ChangedCloakState && verified.IsCloakingEnabled != activeOrPending.OriginalState.IsCloakingEnabled)
+                {
+                    errors.Add("El estado de ocultamiento global no coincide con el estado inicial de la sesión.");
                 }
             }
 

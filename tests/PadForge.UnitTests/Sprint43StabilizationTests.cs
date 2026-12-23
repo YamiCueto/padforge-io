@@ -217,6 +217,61 @@ public sealed class Sprint43StabilizationTests
     }
 
     [Fact]
+    public async Task ExplicitRestoreBaseline_PartialRestoreWithStaleDeviceList_RetainsRecord()
+    {
+        var original = new IsolationStateSnapshot(false, false, [], [], DateTimeOffset.UtcNow);
+        var live = new IsolationStateSnapshot(true, false, ["C:\\PadForge\\PadForge.Desktop.exe"], ["HID\\DEV1", "HID\\DEV2"], DateTimeOffset.UtcNow);
+        var adapter = new CountingFakeHidHideAdapter(live, []);
+        var store = new InMemoryRecoveryStore();
+        var pending = new IsolationRecoveryRecord(
+            "partial-1",
+            DateTimeOffset.UtcNow,
+            1,
+            original,
+            ["C:\\PadForge\\PadForge.Desktop.exe"],
+            ["HID\\DEV1", "HID\\DEV2"],
+            [],
+            true,
+            false);
+        await store.SaveAsync(pending, CancellationToken.None);
+
+        var service = new DeviceIsolationService(adapter, store, new IsolationRecoveryService(adapter, store));
+        var outcome = await service.ExplicitRestoreBaselineAsync(["HID\\DEV1"], disableCloak: true, CancellationToken.None, allowForeignReset: false);
+
+        Assert.False(outcome.Succeeded);
+        Assert.True(outcome.RequiresRecovery);
+        Assert.Contains("DEV2", outcome.Message);
+        Assert.NotNull(await store.LoadAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task ExplicitRestoreBaseline_WhenOwnedCloakUnrestored_RetainsRecord()
+    {
+        var original = new IsolationStateSnapshot(false, false, [], [], DateTimeOffset.UtcNow);
+        var live = new IsolationStateSnapshot(true, false, [], ["HID\\DEV1"], DateTimeOffset.UtcNow);
+        var adapter = new CountingFakeHidHideAdapter(live, []);
+        var store = new InMemoryRecoveryStore();
+        var pending = new IsolationRecoveryRecord(
+            "cloak-left-on",
+            DateTimeOffset.UtcNow,
+            1,
+            original,
+            [],
+            ["HID\\DEV1"],
+            [],
+            true,
+            false);
+        await store.SaveAsync(pending, CancellationToken.None);
+
+        var service = new DeviceIsolationService(adapter, store, new IsolationRecoveryService(adapter, store));
+        var outcome = await service.ExplicitRestoreBaselineAsync(["HID\\DEV1"], disableCloak: false, CancellationToken.None, allowForeignReset: false);
+
+        Assert.False(outcome.Succeeded);
+        Assert.True(outcome.RequiresRecovery);
+        Assert.NotNull(await store.LoadAsync(CancellationToken.None));
+    }
+
+    [Fact]
     public async Task DiagnosticExport_IncludesMetadataAndAnonymizesIdentities()
     {
         var tempDir = CreateTempDir();

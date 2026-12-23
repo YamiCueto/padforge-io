@@ -9,12 +9,14 @@
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <AssemblyName>PadForge.Desktop</AssemblyName>
+    <ApplicationIcon>Assets\padforge.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
     <Using Remove="System.Windows.Forms" />
     <Using Remove="System.Drawing" />
   </ItemGroup>
   <ItemGroup>
+    <Resource Include="Assets\padforge.ico" />
     <Resource Include="Assets\Controllers\*.png" />
     <Resource Include="Assets\Controllers\anchors.json" />
   </ItemGroup>
