@@ -1,3 +1,4 @@
+using System.Text.Json;
 using PadForge.Application.Contracts;
 using PadForge.Application.Models;
 
@@ -7,11 +8,16 @@ public sealed class IsolationRecoveryService
 {
     private readonly IHidHideAdapter _adapter;
     private readonly IIsolationRecoveryStore _store;
+    private readonly IStructuredLogger _logger;
 
-    public IsolationRecoveryService(IHidHideAdapter adapter, IIsolationRecoveryStore store)
+    public IsolationRecoveryService(
+        IHidHideAdapter adapter,
+        IIsolationRecoveryStore store,
+        IStructuredLogger? logger = null)
     {
         _adapter = adapter;
         _store = store;
+        _logger = logger ?? NullStructuredLogger.Instance;
     }
 
     public async Task<IsolationRecoveryRecord?> GetPendingRecordAsync(CancellationToken cancellationToken)
@@ -34,9 +40,26 @@ public sealed class IsolationRecoveryService
     public async Task<IsolationSessionOutcome> RestoreRecordAsync(IsolationRecoveryRecord record, CancellationToken cancellationToken)
     {
         var errors = new List<string>();
+        _logger.Log(
+            StructuredLogLevel.Information,
+            "IsolationRecovery",
+            "RestoreStarted",
+            $"Iniciando restauración de sesión '{record.SessionId}'.",
+            detailsJson: JsonSerializer.Serialize(new
+            {
+                sessionId = record.SessionId,
+                addedDevices = record.AddedHiddenDevices,
+                addedApplications = record.AddedApplications,
+                changedCloakState = record.ChangedCloakState,
+                originalCloak = record.OriginalState.IsCloakingEnabled
+            }));
+
         try
         {
             var current = await _adapter.GetStateAsync(cancellationToken).ConfigureAwait(false);
+            var hadPreexistingForeignCloak = record.OriginalState.IsCloakingEnabled
+                && !record.ChangedCloakState
+                && record.AddedHiddenDevices.Count == 0;
 
             foreach (var device in record.AddedHiddenDevices)
             {
@@ -110,13 +133,42 @@ public sealed class IsolationRecoveryService
             if (errors.Count == 0)
             {
                 await _store.DeleteAsync(cancellationToken).ConfigureAwait(false);
-                return new IsolationSessionOutcome(true, false, "Configuración original de HidHide restaurada y verificada.", verified);
+                var message = hadPreexistingForeignCloak
+                    ? "Cambios propios revertidos; se preservó el ocultamiento preexistente de HidHide (propiedad desconocida o sesión previa)."
+                    : "Configuración original de HidHide restaurada y verificada.";
+                _logger.Log(
+                    hadPreexistingForeignCloak ? StructuredLogLevel.Warning : StructuredLogLevel.Information,
+                    "IsolationRecovery",
+                    hadPreexistingForeignCloak ? "RestorePreservedPreexisting" : "RestoreCompleted",
+                    message,
+                    result: hadPreexistingForeignCloak ? "PreservedPreexisting" : "Restored",
+                    detailsJson: JsonSerializer.Serialize(new
+                    {
+                        sessionId = record.SessionId,
+                        verifiedCloak = verified.IsCloakingEnabled,
+                        verifiedHiddenDevices = verified.HiddenDeviceInstancePaths,
+                        verifiedAllowedApps = verified.AllowedApplications
+                    }));
+                return new IsolationSessionOutcome(true, false, message, verified);
             }
 
-            return new IsolationSessionOutcome(false, true, string.Join(" ", errors), verified);
+            var joined = string.Join(" ", errors);
+            _logger.Log(
+                StructuredLogLevel.Error,
+                "IsolationRecovery",
+                "RestoreIncomplete",
+                $"Restauración incompleta de HidHide; registro de recuperación conservado: {joined}",
+                result: "RecoveryRequired");
+            return new IsolationSessionOutcome(false, true, joined, verified);
         }
         catch (Exception ex)
         {
+            _logger.Log(
+                StructuredLogLevel.Critical,
+                "IsolationRecovery",
+                "RestoreException",
+                $"Error durante recuperación de HidHide; registro conservado: {ex.Message}",
+                result: "RecoveryRequired");
             return new IsolationSessionOutcome(false, true, $"Error durante recuperación de HidHide: {ex.Message}", null);
         }
     }

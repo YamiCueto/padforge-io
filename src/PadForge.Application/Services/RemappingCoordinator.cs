@@ -17,8 +17,11 @@ public sealed class RemappingCoordinator
     private readonly IMappingEngine _mappingEngine;
     private readonly IVirtualGamepadSink _virtualSink;
     private readonly EngineMetrics? _metrics;
+    private readonly IStructuredLogger _logger;
+    private readonly Func<IReadOnlyList<string>>? _xinputTraceReader;
     private readonly ConcurrentDictionary<string, MappingProfile> _profiles = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _ownedVirtualDeviceKeys = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, GamepadState> _lastLoggedInputByKey = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _activeVirtualDeviceIds = new(StringComparer.Ordinal);
     private readonly HashSet<string> _neutralizedVirtualDeviceIds = new(StringComparer.Ordinal);
     private readonly HashSet<string> _faultedPhysicalKeys = new(StringComparer.Ordinal);
@@ -32,13 +35,17 @@ public sealed class RemappingCoordinator
         IDeviceIdentityResolver identityResolver,
         IMappingEngine mappingEngine,
         IVirtualGamepadSink virtualSink,
-        EngineMetrics? metrics = null)
+        EngineMetrics? metrics = null,
+        IStructuredLogger? logger = null,
+        Func<IReadOnlyList<string>>? xinputTraceReader = null)
     {
         _captureSource = captureSource;
         _identityResolver = identityResolver;
         _mappingEngine = mappingEngine;
         _virtualSink = virtualSink;
         _metrics = metrics;
+        _logger = logger ?? NullStructuredLogger.Instance;
+        _xinputTraceReader = xinputTraceReader;
     }
 
     public IReadOnlyList<string> ActiveVirtualDeviceIds
@@ -248,9 +255,57 @@ public sealed class RemappingCoordinator
                 profileMs += (profEnd - profStart) * TicksToMs;
 
                 var subStart = Stopwatch.GetTimestamp();
-                await _virtualSink.SubmitAsync(virtualId, mapped, cancellationToken).ConfigureAwait(false);
+                var submitResult = "OK";
+                try
+                {
+                    await _virtualSink.SubmitAsync(virtualId, mapped, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    submitResult = $"Error:{ex.Message}";
+                    _logger.Log(
+                        StructuredLogLevel.Error,
+                        "Remapping",
+                        "SubmitReportFailed",
+                        $"Error enviando reporte a '{virtualId}': {ex.Message}",
+                        physicalIdentity: identity.PersistentKey,
+                        virtualIdentity: virtualId,
+                        profileId: activeProfile.ProfileId,
+                        result: submitResult);
+                    throw;
+                }
+
                 var subEnd = Stopwatch.GetTimestamp();
-                submitMs += (subEnd - subStart) * TicksToMs;
+                var singleSubmitMs = (subEnd - subStart) * TicksToMs;
+                submitMs += singleSubmitMs;
+
+                if (_logger.IsRemapTraceEnabled)
+                {
+                    var changed = !_lastLoggedInputByKey.TryGetValue(identity.PersistentKey, out var previous)
+                        || previous.Buttons != frame.State.Buttons
+                        || previous.Triggers.Left != frame.State.Triggers.Left
+                        || previous.Triggers.Right != frame.State.Triggers.Right;
+
+                    if (changed)
+                    {
+                        _lastLoggedInputByKey[identity.PersistentKey] = frame.State;
+                        var xinputObserved = _xinputTraceReader is null ? null : string.Join(", ", _xinputTraceReader());
+                        var s80Tag = string.Equals(activeProfile.ProfileId, "data-frog-s80-efootball", StringComparison.OrdinalIgnoreCase)
+                            ? " [DataFrogS80:X->Y,Y->X,A->B,B->A]"
+                            : string.Empty;
+                        _logger.Log(
+                            StructuredLogLevel.Trace,
+                            "RemapTrace",
+                            "InputTransformed",
+                            $"IN=[{frame.State.Buttons}] LT={frame.State.Triggers.Left} RT={frame.State.Triggers.Right} -> OUT=[{mapped.Buttons}] LT={mapped.Triggers.Left} RT={mapped.Triggers.Right}{s80Tag}",
+                            durationMs: singleSubmitMs,
+                            physicalIdentity: identity.PersistentKey,
+                            virtualIdentity: virtualId,
+                            profileId: activeProfile.ProfileId,
+                            result: submitResult,
+                            detailsJson: xinputObserved is null ? null : $"{{\"xinputObserved\":\"{xinputObserved.Replace("\"", "\\\"")}\"}}");
+                    }
+                }
 
                 var mappedSnapshot = new DevicePipelineSnapshot(
                     identity,
@@ -379,6 +434,13 @@ public sealed class RemappingCoordinator
         {
             _neutralizeAttempts[virtualId] = attempts + 1;
             _metrics?.RecordNeutralizeFailure($"Neutralize '{virtualId}' attempt {attempts + 1} failed: {ex.Message}");
+            _logger.Log(
+                StructuredLogLevel.Error,
+                "Remapping",
+                "NeutralizeFailed",
+                $"Neutralización fallida para '{virtualId}' (intento {attempts + 1}): {ex.Message}",
+                virtualIdentity: virtualId,
+                result: "Failed");
             return false;
         }
     }

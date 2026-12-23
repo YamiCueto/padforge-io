@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using PadForge.Domain;
 using PadForge.Infrastructure.Identity;
@@ -12,6 +13,7 @@ internal static class Program
     public const int ExitInconclusive = 2;
 
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+    private static readonly Guid IidDirectInput8W = new("BF798031-483A-4DA2-AA99-5D64ED369700");
 
     private static async Task<int> Main(string[] args)
     {
@@ -34,6 +36,7 @@ internal static class Program
         var blockedPhysicalByIsolation = 0;
         var ambiguousPhysicalErrors = 0;
         var accessibleVirtual = 0;
+        var physicalHidLinks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var deviceReports = new List<ProbeDeviceReport>();
 
         foreach (var d in hidDevices)
@@ -44,6 +47,11 @@ internal static class Program
             if (identity.Origin == DeviceOrigin.Physical)
             {
                 physicalCount++;
+                if (!string.IsNullOrWhiteSpace(d.DevicePath))
+                {
+                    physicalHidLinks.Add(NormalizePath(d.DevicePath));
+                }
+
                 if (openResult.Kind == HandleOpenKind.Opened)
                 {
                     accessiblePhysical++;
@@ -77,20 +85,42 @@ internal static class Program
         }
 
         gameInput.EnsureInitialized();
-        var giDeviceCount = 0;
+        var giConnectedCount = 0;
+        var giPhysicalCount = 0;
+        var giVirtualCount = 0;
         if (gameInput.IsRuntimeAvailable)
         {
             for (var i = 0; i < 12; i++)
             {
                 await Task.Delay(120);
                 var frames = await gameInput.ReadFramesAsync(CancellationToken.None);
-                giDeviceCount = frames.Count(f => f.IsConnected);
-                if (giDeviceCount > 0)
+                giConnectedCount = 0;
+                giPhysicalCount = 0;
+                giVirtualCount = 0;
+                foreach (var frame in frames.Where(f => f.IsConnected))
+                {
+                    giConnectedCount++;
+                    var id = resolver.Resolve(frame.Descriptor);
+                    if (id.Origin == DeviceOrigin.Physical)
+                    {
+                        giPhysicalCount++;
+                    }
+                    else if (id.Origin is DeviceOrigin.VirtualKnown or DeviceOrigin.VirtualUnknown)
+                    {
+                        giVirtualCount++;
+                    }
+                }
+
+                if (giConnectedCount > 0)
                 {
                     break;
                 }
             }
         }
+
+        var directInputCount = CountDirectInputGameControllers();
+        var winMmCount = CountWinMmJoysticks();
+        var rawInputPhysicalMatches = ProbeRawInputPhysicalMatches(physicalHidLinks);
 
         var scenario = ClassifyScenario(
             connectedXInput.Length,
@@ -100,7 +130,13 @@ internal static class Program
             ambiguousPhysicalErrors,
             accessibleVirtual,
             physicalCount,
-            virtualCount);
+            virtualCount,
+            gameInput.IsRuntimeAvailable,
+            giConnectedCount,
+            giPhysicalCount,
+            directInputCount,
+            winMmCount,
+            rawInputPhysicalMatches.Count);
 
         var (verdict, exitCode) = EvaluateVerdict(expectedMode, scenario, ambiguousPhysicalErrors);
 
@@ -113,6 +149,10 @@ internal static class Program
             expectedRoutes,
             expectedMode,
             connectedXInput.Length,
+            directInputCount,
+            winMmCount,
+            rawInputPhysicalMatches.Count,
+            rawInputPhysicalMatches,
             physicalCount,
             virtualCount,
             accessiblePhysical,
@@ -120,8 +160,15 @@ internal static class Program
             ambiguousPhysicalErrors,
             accessibleVirtual,
             gameInput.IsRuntimeAvailable,
-            giDeviceCount,
+            giConnectedCount,
+            giPhysicalCount,
+            giVirtualCount,
             connectedXInput.Select(s => s.SlotIndex).ToArray(),
+            new LayerClassification(
+                $"PnP_HID_Physical={physicalCount}, PnP_HID_Virtual={virtualCount}, RawInput_Physical={rawInputPhysicalMatches.Count}",
+                $"XInput={connectedXInput.Length}, DirectInput8={directInputCount}, WinMM={winMmCount}, GameInputPhysical={giPhysicalCount}, GameInputConnected={giConnectedCount}, HidOpenPhysical={accessiblePhysical}, HidOpenVirtual={accessibleVirtual}",
+                false,
+                "Ninguna pulsación física fue ejercitada durante esta ejecución automática de la sonda."),
             deviceReports);
 
         if (jsonOutput)
@@ -135,9 +182,20 @@ internal static class Program
         Console.WriteLine($"EXPECTED_ROUTES={report.ExpectedRoutes} EXPECTED_MODE={report.ExpectedMode}");
         Console.WriteLine($"PROCESS={report.ProcessPath}");
         Console.WriteLine($"XINPUT={report.ConnectedXInputCount}/4 SLOTS=[{string.Join(",", report.XInputSlots)}]");
+        Console.WriteLine($"DIRECTINPUT8={report.DirectInputControllerCount}");
+        Console.WriteLine($"WINMM_JOY={report.WinMmJoystickCount}");
+        Console.WriteLine($"RAWINPUT_PHYSICAL_VISIBLE={report.RawInputPhysicalCount}");
         Console.WriteLine($"HID_PHYSICAL=OPEN:{report.AccessiblePhysicalCount} BLOCKED:{report.BlockedPhysicalCount} OTHER_ERR:{report.AmbiguousPhysicalErrorCount} / TOTAL:{report.PhysicalDeviceCount}");
         Console.WriteLine($"HID_VIRTUAL=OPEN:{report.AccessibleVirtualCount} / TOTAL:{report.VirtualDeviceCount}");
-        Console.WriteLine($"GAMEINPUT_AVAILABLE={report.GameInputAvailable} CONNECTED={report.GameInputConnectedCount}");
+        Console.WriteLine($"GAMEINPUT_AVAILABLE={report.GameInputAvailable} CONNECTED={report.GameInputConnectedCount} PHYSICAL={report.GameInputPhysicalCount} VIRTUAL={report.GameInputVirtualCount}");
+        Console.WriteLine($"LAYER_ENUMERATED={report.Classification.EnumeratedLayerSummary}");
+        Console.WriteLine($"LAYER_ACCESSIBLE={report.Classification.AccessibleLayerSummary}");
+        Console.WriteLine($"EFFECTIVE_INPUT_VERIFIED={report.Classification.EffectiveInputVerified} ({report.Classification.EffectiveInputNote})");
+        foreach (var raw in report.RawInputPhysicalPaths)
+        {
+            Console.WriteLine($"  [RawInputLeak] {raw}");
+        }
+
         foreach (var dev in report.Devices)
         {
             Console.WriteLine($"  [{dev.Origin}] Handle={dev.OpenKind} Err={dev.Win32Error} Inst={dev.InstanceId} Parent={dev.ParentInstanceId}");
@@ -154,27 +212,50 @@ internal static class Program
         int ambiguousPhysicalErrors,
         int accessibleVirtual,
         int physicalCount,
-        int virtualCount)
+        int virtualCount,
+        bool gameInputAvailable,
+        int giConnectedCount,
+        int giPhysicalCount,
+        int directInputCount,
+        int winMmCount,
+        int rawInputPhysicalCount)
     {
         if (ambiguousPhysicalErrors > 0)
         {
             return "INCONCLUSIVE_HANDLE_ERRORS";
         }
 
-        if (accessiblePhysical == 0
+        var giIsolated = !gameInputAvailable || (giPhysicalCount == 0 && giConnectedCount == expectedRoutes);
+        var handlesAndApisIsolated = accessiblePhysical == 0
             && accessibleVirtual == expectedRoutes
             && xinputCount == expectedRoutes
-            && (physicalCount == 0 || blockedPhysical == physicalCount))
+            && directInputCount == expectedRoutes
+            && winMmCount == expectedRoutes
+            && giIsolated
+            && (physicalCount == 0 || blockedPhysical == physicalCount);
+
+        if (handlesAndApisIsolated && rawInputPhysicalCount == 0)
         {
             return "GAME_MODE";
+        }
+
+        if (handlesAndApisIsolated && rawInputPhysicalCount > 0)
+        {
+            return "GAME_MODE_RAWINPUT_ENUM_VISIBLE";
         }
 
         if (accessiblePhysical == expectedRoutes
             && accessibleVirtual == 0
             && virtualCount == 0
-            && xinputCount == expectedRoutes)
+            && xinputCount == expectedRoutes
+            && (!gameInputAvailable || giPhysicalCount == expectedRoutes))
         {
             return "BASE_OR_RESTORED";
+        }
+
+        if (giPhysicalCount > 0 && accessibleVirtual >= 1)
+        {
+            return "EXPERIMENTAL_VISIBLE_DUPLICATES";
         }
 
         if (accessiblePhysical >= 1 && accessibleVirtual >= 1)
@@ -192,7 +273,7 @@ internal static class Program
 
     private static (string Verdict, int ExitCode) EvaluateVerdict(string expectedMode, string scenario, int ambiguousErrors)
     {
-        if (ambiguousErrors > 0 || scenario == "INCONCLUSIVE_HANDLE_ERRORS")
+        if (ambiguousErrors > 0 || scenario is "INCONCLUSIVE_HANDLE_ERRORS" or "GAME_MODE_RAWINPUT_ENUM_VISIBLE")
         {
             return ("INCONCLUSIVE", ExitInconclusive);
         }
@@ -213,6 +294,136 @@ internal static class Program
                 : ("INCONCLUSIVE", ExitInconclusive)
         };
     }
+
+    private static int CountDirectInputGameControllers()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return 0;
+        }
+
+        try
+        {
+            var riid = IidDirectInput8W;
+            var hinst = GetModuleHandleW(null);
+            var hr = DirectInput8Create(hinst, 0x0800, ref riid, out var di, IntPtr.Zero);
+            if (hr != 0 || di == IntPtr.Zero)
+            {
+                return -1;
+            }
+
+            try
+            {
+                var vtbl = Marshal.ReadIntPtr(di);
+                var enumPtr = Marshal.ReadIntPtr(vtbl, 4 * IntPtr.Size);
+                var enumFn = Marshal.GetDelegateForFunctionPointer<EnumDevicesDelegate>(enumPtr);
+                var count = 0;
+                enumFn(di, 4, (ref DiDeviceInstanceW _, IntPtr _) =>
+                {
+                    count++;
+                    return 1;
+                }, IntPtr.Zero, 1);
+                return count;
+            }
+            finally
+            {
+                Marshal.Release(di);
+            }
+        }
+        catch
+        {
+            return -1;
+        }
+    }
+
+    private static int CountWinMmJoysticks()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return 0;
+        }
+
+        try
+        {
+            var total = joyGetNumDevs();
+            var connected = 0;
+            var size = (uint)Marshal.SizeOf<JoyInfoEx>();
+            for (uint i = 0; i < total; i++)
+            {
+                var info = new JoyInfoEx { Size = size, Flags = 0xFF };
+                if (joyGetPosEx(i, ref info) == 0)
+                {
+                    connected++;
+                }
+            }
+
+            return connected;
+        }
+        catch
+        {
+            return -1;
+        }
+    }
+
+    private static List<string> ProbeRawInputPhysicalMatches(HashSet<string> physicalHidLinks)
+    {
+        var matches = new List<string>();
+        if (!OperatingSystem.IsWindows() || physicalHidLinks.Count == 0)
+        {
+            return matches;
+        }
+
+        try
+        {
+            uint count = 0;
+            var structSize = (uint)Marshal.SizeOf<RawInputDeviceList>();
+            GetRawInputDeviceList(null, ref count, structSize);
+            if (count == 0)
+            {
+                return matches;
+            }
+
+            var list = new RawInputDeviceList[count];
+            GetRawInputDeviceList(list, ref count, structSize);
+            for (var i = 0; i < count; i++)
+            {
+                if (list[i].Type != 2)
+                {
+                    continue;
+                }
+
+                uint len = 0;
+                GetRawInputDeviceInfoW(list[i].Device, 0x20000007, IntPtr.Zero, ref len);
+                if (len == 0)
+                {
+                    continue;
+                }
+
+                var buf = Marshal.AllocHGlobal((int)(len * 2));
+                try
+                {
+                    GetRawInputDeviceInfoW(list[i].Device, 0x20000007, buf, ref len);
+                    var name = Marshal.PtrToStringUni(buf);
+                    if (!string.IsNullOrWhiteSpace(name) && physicalHidLinks.Contains(NormalizePath(name)))
+                    {
+                        matches.Add(name);
+                    }
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buf);
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return matches;
+    }
+
+    private static string NormalizePath(string path) =>
+        path.Trim().Replace('\\', '#').ToUpperInvariant();
 
     private static int ParseExpectedRoutes(string[] args)
     {
@@ -304,6 +515,71 @@ internal static class Program
         OtherError = 5
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RawInputDeviceList
+    {
+        public IntPtr Device;
+        public uint Type;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JoyInfoEx
+    {
+        public uint Size;
+        public uint Flags;
+        public uint X;
+        public uint Y;
+        public uint Z;
+        public uint R;
+        public uint U;
+        public uint V;
+        public uint Buttons;
+        public uint ButtonNumber;
+        public uint Pov;
+        public uint Reserved1;
+        public uint Reserved2;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct DiDeviceInstanceW
+    {
+        public uint Size;
+        public Guid InstanceGuid;
+        public Guid ProductGuid;
+        public uint DevType;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string InstanceName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string ProductName;
+        public Guid ForceFeedbackGuid;
+        public ushort UsagePage;
+        public ushort Usage;
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int EnumDeviceCallback(ref DiDeviceInstanceW instance, IntPtr context);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int EnumDevicesDelegate(IntPtr self, uint devType, EnumDeviceCallback callback, IntPtr context, uint flags);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint GetRawInputDeviceList([Out] RawInputDeviceList[]? list, ref uint count, uint size);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetRawInputDeviceInfoW(IntPtr device, uint command, IntPtr data, ref uint size);
+
+    [DllImport("winmm.dll")]
+    private static extern uint joyGetNumDevs();
+
+    [DllImport("winmm.dll")]
+    private static extern uint joyGetPosEx(uint id, ref JoyInfoEx info);
+
+    [DllImport("dinput8.dll", CharSet = CharSet.Unicode)]
+    private static extern int DirectInput8Create(IntPtr hinst, uint version, ref Guid riid, out IntPtr ppv, IntPtr punkOuter);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr GetModuleHandleW(string? moduleName);
+
     private sealed record HandleOpenResult(HandleOpenKind Kind, int Win32Error, string Detail);
 
     private sealed record ProbeDeviceReport(
@@ -315,6 +591,12 @@ internal static class Program
         int Win32Error,
         string Detail);
 
+    private sealed record LayerClassification(
+        string EnumeratedLayerSummary,
+        string AccessibleLayerSummary,
+        bool EffectiveInputVerified,
+        string EffectiveInputNote);
+
     private sealed record ProbeReport(
         DateTimeOffset TimestampUtc,
         string ProcessPath,
@@ -324,6 +606,10 @@ internal static class Program
         int ExpectedRoutes,
         string ExpectedMode,
         int ConnectedXInputCount,
+        int DirectInputControllerCount,
+        int WinMmJoystickCount,
+        int RawInputPhysicalCount,
+        IReadOnlyList<string> RawInputPhysicalPaths,
         int PhysicalDeviceCount,
         int VirtualDeviceCount,
         int AccessiblePhysicalCount,
@@ -332,6 +618,9 @@ internal static class Program
         int AccessibleVirtualCount,
         bool GameInputAvailable,
         int GameInputConnectedCount,
+        int GameInputPhysicalCount,
+        int GameInputVirtualCount,
         IReadOnlyList<int> XInputSlots,
+        LayerClassification Classification,
         IReadOnlyList<ProbeDeviceReport> Devices);
 }

@@ -49,6 +49,29 @@
 
       <Border Style="{StaticResource CardStyle}" BorderBrush="{StaticResource BorderStrongBrush}" Margin="0,0,0,14">
         <StackPanel>
+          <TextBlock Text="Registros y depuración (JSONL)" Style="{StaticResource SectionTitleStyle}" Margin="0,0,0,6" />
+          <TextBlock Text="{Binding LogStatusMessage}" FontFamily="{StaticResource MonoFont}" FontSize="11.5" Foreground="{StaticResource AccentHoverBrush}" TextWrapping="Wrap" Margin="0,0,0,6" />
+          <TextBlock FontFamily="{StaticResource MonoFont}" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,0,0,8">
+            <Run Text="Sesión: " />
+            <Run Text="{Binding LogSessionId, Mode=OneWay}" Foreground="{StaticResource TextPrimaryBrush}" />
+            <Run Text="  |  Escritos: " />
+            <Run Text="{Binding LogWrittenCount, Mode=OneWay}" Foreground="{StaticResource TextPrimaryBrush}" />
+            <Run Text="  |  Descartados: " />
+            <Run Text="{Binding LogDroppedCount, Mode=OneWay}" Foreground="{StaticResource TextPrimaryBrush}" />
+          </TextBlock>
+          <TextBlock Text="{Binding LogsDirectoryPath}" FontFamily="{StaticResource MonoFont}" FontSize="10.5" Foreground="{StaticResource TextMutedBrush}" TextWrapping="Wrap" Margin="0,0,0,10" />
+          <CheckBox Content="Activar depuración de remapeo (traza temporal desde GameInput hasta ViGEmBus)" IsChecked="{Binding IsRemapTraceEnabled, Mode=TwoWay}" Foreground="{StaticResource TextPrimaryBrush}" FontSize="12" Margin="0,0,0,6" />
+          <CheckBox Content="Permitir sesión de diagnóstico supervisada (experimental) si solo queda RawInput enumerado" IsChecked="{Binding AllowSupervisedDiagnosticSession, Mode=TwoWay}" Foreground="#FCD34D" FontSize="12" Margin="0,0,0,10" />
+          <WrapPanel>
+            <Button Style="{StaticResource SecondaryButtonStyle}" Content="Abrir carpeta de logs" Margin="0,0,8,6" Command="{Binding OpenLogsFolderCommand}" />
+            <Button Style="{StaticResource SecondaryButtonStyle}" Content="Exportar diagnóstico" Margin="0,0,8,6" Command="{Binding ExportDiagnosticsCommand}" />
+            <Button Style="{StaticResource DangerButtonStyle}" Content="Limpiar registros históricos" Margin="0,0,8,6" Command="{Binding ClearHistoricalLogsCommand}" />
+          </WrapPanel>
+        </StackPanel>
+      </Border>
+
+      <Border Style="{StaticResource CardStyle}" BorderBrush="{StaticResource BorderStrongBrush}" Margin="0,0,0,14">
+        <StackPanel>
           <Grid Margin="0,0,0,6">
             <Grid.ColumnDefinitions>
               <ColumnDefinition Width="*" />

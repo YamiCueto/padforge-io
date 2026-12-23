@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Text.Json;
 using PadForge.Application.Contracts;
 using PadForge.Application.Models;
 using PadForge.Application.Services;
@@ -22,6 +23,7 @@ public sealed class CaptureSessionService : IDisposable
     private readonly ViGEmVirtualGamepadSink _realViGEmSink;
     private readonly XInputDiagnosticProbe _xinputProbe;
     private readonly DeviceIsolationService _isolationService;
+    private readonly IStructuredLogger _logger;
     private readonly RemappingEngineService _previewEngine;
     private readonly RemappingEngineService _realRoutingEngine;
     private readonly SemaphoreSlim _sessionGate = new(1, 1);
@@ -33,7 +35,9 @@ public sealed class CaptureSessionService : IDisposable
     private int _emergencyRequested;
     private bool _isRealRoutingActive;
     private bool _isGameModeActive;
+    private bool _isSupervisedDiagnosticActive;
     private bool _isExternalIsolationVerified;
+    private bool _allowSupervisedDiagnosticSession;
     private bool _disposed;
 
     public CaptureSessionService(
@@ -45,7 +49,8 @@ public sealed class CaptureSessionService : IDisposable
         SimulatedVirtualGamepadSink previewSink,
         ViGEmVirtualGamepadSink realViGEmSink,
         XInputDiagnosticProbe xinputProbe,
-        DeviceIsolationService isolationService)
+        DeviceIsolationService isolationService,
+        IStructuredLogger? logger = null)
     {
         _simulatedSource = simulatedSource;
         _gameInputSource = gameInputSource;
@@ -56,6 +61,7 @@ public sealed class CaptureSessionService : IDisposable
         _realViGEmSink = realViGEmSink;
         _xinputProbe = xinputProbe;
         _isolationService = isolationService;
+        _logger = logger ?? NullStructuredLogger.Instance;
 
         _previewEngine = new RemappingEngineService(TimeSpan.FromMilliseconds(4));
         _realRoutingEngine = new RemappingEngineService(TimeSpan.FromMilliseconds(2));
@@ -64,7 +70,8 @@ public sealed class CaptureSessionService : IDisposable
             _identityResolver,
             _mappingEngine,
             _previewSink,
-            _previewEngine.Metrics);
+            _previewEngine.Metrics,
+            _logger);
     }
 
     public CaptureMode ActiveMode => _activeMode;
@@ -77,7 +84,17 @@ public sealed class CaptureSessionService : IDisposable
 
     public bool IsGameModeActive => Volatile.Read(ref _isGameModeActive);
 
+    public bool IsSupervisedDiagnosticActive => Volatile.Read(ref _isSupervisedDiagnosticActive);
+
     public bool IsExternalIsolationVerified => Volatile.Read(ref _isExternalIsolationVerified);
+
+    public bool AllowSupervisedDiagnosticSession
+    {
+        get => Volatile.Read(ref _allowSupervisedDiagnosticSession);
+        set => Volatile.Write(ref _allowSupervisedDiagnosticSession, value);
+    }
+
+    public IStructuredLogger Logger => _logger;
 
     public DeviceIsolationService Isolation => _isolationService;
 
@@ -173,7 +190,7 @@ public sealed class CaptureSessionService : IDisposable
                 {
                     CaptureMode.GameInputV4 => CreateGameInputCoordinator(),
                     CaptureMode.DirectHid => CreateDirectHidCoordinator(),
-                    _ => new RemappingCoordinator(_simulatedSource, _identityResolver, _mappingEngine, _previewSink, _previewEngine.Metrics)
+                    _ => new RemappingCoordinator(_simulatedSource, _identityResolver, _mappingEngine, _previewSink, _previewEngine.Metrics, _logger)
                 };
             }
 
@@ -362,7 +379,9 @@ public sealed class CaptureSessionService : IDisposable
                 _identityResolver,
                 _mappingEngine,
                 _realViGEmSink,
-                _realRoutingEngine.Metrics);
+                _realRoutingEngine.Metrics,
+                _logger,
+                ReadConnectedXInputSummaries);
 
             coordinator.SetAllowedPhysicalKeys(distinctKeys);
             foreach (var route in routes)
@@ -382,6 +401,13 @@ public sealed class CaptureSessionService : IDisposable
                 }
 
                 await _realViGEmSink.EnsureCreatedAsync(virtualId, cancellationToken).ConfigureAwait(false);
+                _logger.Log(
+                    StructuredLogLevel.Information,
+                    "VirtualGamepad",
+                    "VirtualCreated",
+                    $"Dispositivo virtual '{virtualId}' creado en ViGEmBus.",
+                    virtualIdentity: virtualId,
+                    result: "Created");
             }
 
             lock (_gate)
@@ -411,15 +437,19 @@ public sealed class CaptureSessionService : IDisposable
                 VerifyExternalIsolationAsync,
                 () => Volatile.Read(ref _emergencyRequested) != 0,
                 _ => RunIndependentCleanupStagesAsync(hadIsolation: true, stopRealEngine: true, isEmergency: Volatile.Read(ref _emergencyRequested) != 0),
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken,
+                allowSupervisedRawInputPending: Volatile.Read(ref _allowSupervisedDiagnosticSession)).ConfigureAwait(false);
 
+            var supervised = finalized.ResultingMode == OperationalMode.SupervisedDiagnosticActive;
             Volatile.Write(ref _isRealRoutingActive, finalized.Success);
             Volatile.Write(ref _isGameModeActive, finalized.IsGameModeActive);
+            Volatile.Write(ref _isSupervisedDiagnosticActive, supervised);
             Volatile.Write(ref _isExternalIsolationVerified, finalized.IsExternalIsolationVerified);
             SetOperationalMode(finalized.ResultingMode);
 
             if (!finalized.Success)
             {
+                _logger.Log(StructuredLogLevel.Warning, "GameMode", "ActivationBlocked", finalized.Message, result: finalized.ResultingMode.ToString());
                 return (false, finalized.Message);
             }
 
@@ -428,7 +458,14 @@ public sealed class CaptureSessionService : IDisposable
             var accessNote = accessiblePhysical == routes.Count
                 ? $"Acceso físico verificado en PADFORGE ({SpanishText.FormatDevices(accessiblePhysical)} disponibles; en reposo hasta recibir pulsaciones)."
                 : $"Aviso: {accessiblePhysical}/{routes.Count} mandos físicos visibles tras aislar.";
-            return (true, $"{finalized.Message} {accessNote}");
+            var finalMessage = $"{finalized.Message} {accessNote}";
+            _logger.Log(
+                supervised ? StructuredLogLevel.Warning : StructuredLogLevel.Information,
+                "GameMode",
+                supervised ? "SupervisedDiagnosticStarted" : "GameModeStarted",
+                finalMessage,
+                result: finalized.ResultingMode.ToString());
+            return (true, finalMessage);
         }
         catch (Exception ex)
         {
@@ -455,8 +492,16 @@ public sealed class CaptureSessionService : IDisposable
         try
         {
             SetOperationalMode(OperationalMode.Stopping);
-            var hadIsolation = Volatile.Read(ref _isGameModeActive) || _isolationService.ActiveRecord is not null;
+            var hadIsolation = Volatile.Read(ref _isGameModeActive)
+                || Volatile.Read(ref _isSupervisedDiagnosticActive)
+                || _isolationService.ActiveRecord is not null;
             var cleanup = await RunIndependentCleanupStagesAsync(hadIsolation, stopRealEngine: true, isEmergency: false).ConfigureAwait(false);
+            _logger.Log(
+                cleanup.Succeeded ? StructuredLogLevel.Information : StructuredLogLevel.Error,
+                "GameMode",
+                "StopCompleted",
+                cleanup.SummaryMessage,
+                result: cleanup.Succeeded ? "OK" : (cleanup.RequiresRecovery ? "RecoveryRequired" : "Incomplete"));
 
             if (cleanup.RequiresRecovery || !cleanup.Succeeded)
             {
@@ -487,9 +532,17 @@ public sealed class CaptureSessionService : IDisposable
         await _sessionGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
         try
         {
-            var hadIsolation = Volatile.Read(ref _isGameModeActive) || _isolationService.ActiveRecord is not null;
+            var hadIsolation = Volatile.Read(ref _isGameModeActive)
+                || Volatile.Read(ref _isSupervisedDiagnosticActive)
+                || _isolationService.ActiveRecord is not null;
             var cleanup = await RunIndependentCleanupStagesAsync(hadIsolation, stopRealEngine: true, isEmergency: true).ConfigureAwait(false);
             SetOperationalMode(cleanup.RequiresRecovery ? OperationalMode.RecoveryRequired : OperationalMode.EmergencyStopped);
+            _logger.Log(
+                cleanup.Succeeded ? StructuredLogLevel.Warning : StructuredLogLevel.Critical,
+                "EmergencyStop",
+                "Completed",
+                cleanup.SummaryMessage,
+                result: cleanup.Succeeded ? "OK" : (cleanup.RequiresRecovery ? "RecoveryRequired" : "Incomplete"));
             return cleanup;
         }
         finally
@@ -502,6 +555,7 @@ public sealed class CaptureSessionService : IDisposable
     {
         Volatile.Write(ref _isRealRoutingActive, false);
         Volatile.Write(ref _isGameModeActive, false);
+        Volatile.Write(ref _isSupervisedDiagnosticActive, false);
         Volatile.Write(ref _isExternalIsolationVerified, false);
 
         return await GameModeOrchestrator.ExecuteIndependentCleanupAsync(
@@ -518,14 +572,16 @@ public sealed class CaptureSessionService : IDisposable
             isEmergency).ConfigureAwait(false);
     }
 
-    private static async Task<ExternalProbeResult> VerifyExternalIsolationAsync(int expectedRoutes, CancellationToken cancellationToken)
+    private async Task<ExternalProbeResult> VerifyExternalIsolationAsync(int expectedRoutes, CancellationToken cancellationToken)
     {
         var probePath = ResolveIsolationProbePath();
         if (probePath is null)
         {
+            _logger.Log(StructuredLogLevel.Error, "IsolationProbe", "Missing", "PadForge.IsolationProbe.exe no encontrado.", result: "Missing");
             return new ExternalProbeResult(ProbeVerdict.Missing, "PadForge.IsolationProbe.exe no encontrado.");
         }
 
+        var sw = Stopwatch.StartNew();
         try
         {
             var psi = new ProcessStartInfo
@@ -541,6 +597,7 @@ public sealed class CaptureSessionService : IDisposable
             psi.ArgumentList.Add("game");
             psi.ArgumentList.Add("--expected-routes");
             psi.ArgumentList.Add(expectedRoutes.ToString());
+            psi.ArgumentList.Add("--json");
 
             using var process = Process.Start(psi);
             if (process is null)
@@ -551,21 +608,54 @@ public sealed class CaptureSessionService : IDisposable
             process.StandardInput.Close();
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(8));
+            var stdoutTask = process.StandardOutput.ReadToEndAsync(timeout.Token);
+            var stderrTask = process.StandardError.ReadToEndAsync(timeout.Token);
             await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+            sw.Stop();
 
-            return process.ExitCode switch
+            var stdout = await stdoutTask.ConfigureAwait(false);
+            var stderr = await stderrTask.ConfigureAwait(false);
+            var scenario = string.Empty;
+            try
             {
-                0 => new ExternalProbeResult(ProbeVerdict.Pass, "PASS"),
-                1 => new ExternalProbeResult(ProbeVerdict.Fail, "La sonda externa detectó visibilidad no deseada o discrepancia en XInput."),
-                _ => new ExternalProbeResult(ProbeVerdict.Inconclusive, $"La sonda externa devolvió resultado inconcluso (EXIT={process.ExitCode}).")
+                using var doc = JsonDocument.Parse(stdout);
+                if (doc.RootElement.TryGetProperty("Scenario", out var sc))
+                {
+                    scenario = sc.GetString() ?? string.Empty;
+                }
+            }
+            catch
+            {
+            }
+
+            var result = process.ExitCode switch
+            {
+                0 => new ExternalProbeResult(ProbeVerdict.Pass, "PASS", scenario, stdout),
+                1 => new ExternalProbeResult(ProbeVerdict.Fail, "La sonda externa detectó visibilidad no deseada o discrepancia en XInput.", scenario, stdout),
+                _ => new ExternalProbeResult(ProbeVerdict.Inconclusive, $"La sonda externa devolvió resultado inconcluso (EXIT={process.ExitCode}, scenario={scenario}).", scenario, stdout)
             };
+
+            _logger.Log(
+                result.Verdict == ProbeVerdict.Pass ? StructuredLogLevel.Information : StructuredLogLevel.Warning,
+                "IsolationProbe",
+                "Completed",
+                $"{result.Verdict} scenario={scenario} exit={process.ExitCode}",
+                sw.Elapsed.TotalMilliseconds,
+                result: result.Verdict.ToString(),
+                detailsJson: string.IsNullOrWhiteSpace(stdout) ? (string.IsNullOrWhiteSpace(stderr) ? null : JsonSerializer.Serialize(new { stderr })) : stdout);
+
+            return result;
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
+            sw.Stop();
+            _logger.Log(StructuredLogLevel.Warning, "IsolationProbe", "Timeout", "La sonda externa excedió el tiempo límite de 8 s.", sw.Elapsed.TotalMilliseconds, result: "Timeout");
             return new ExternalProbeResult(ProbeVerdict.Timeout, "La sonda externa excedió el tiempo límite de 8 s.");
         }
         catch (Exception ex)
         {
+            sw.Stop();
+            _logger.Log(StructuredLogLevel.Error, "IsolationProbe", "Exception", ex.Message, sw.Elapsed.TotalMilliseconds, result: "Inconclusive");
             return new ExternalProbeResult(ProbeVerdict.Inconclusive, $"Error ejecutando sonda externa: {ex.Message}");
         }
     }
@@ -590,22 +680,56 @@ public sealed class CaptureSessionService : IDisposable
     private RemappingCoordinator CreateGameInputCoordinator()
     {
         _gameInputSource.EnsureInitialized();
-        return new RemappingCoordinator(_gameInputSource, _identityResolver, _mappingEngine, _previewSink, _previewEngine.Metrics);
+        return new RemappingCoordinator(_gameInputSource, _identityResolver, _mappingEngine, _previewSink, _previewEngine.Metrics, _logger, ReadConnectedXInputSummaries);
     }
 
     private RemappingCoordinator CreateDirectHidCoordinator()
     {
         _directHidSource.RequestRescan();
-        return new RemappingCoordinator(_directHidSource, _identityResolver, _mappingEngine, _previewSink, _previewEngine.Metrics);
+        return new RemappingCoordinator(_directHidSource, _identityResolver, _mappingEngine, _previewSink, _previewEngine.Metrics, _logger, ReadConnectedXInputSummaries);
     }
 
-    private void SetOperationalMode(OperationalMode mode) =>
-        Volatile.Write(ref _operationalMode, (int)mode);
+    private IReadOnlyList<string> ReadConnectedXInputSummaries()
+    {
+        var slots = _xinputProbe.ReadAllSlots();
+        var active = new List<string>();
+        foreach (var s in slots.Where(x => x.IsConnected))
+        {
+            active.Add($"S{s.SlotIndex}(pkt:{s.PacketNumber},btn:{s.Buttons},lt:{s.LeftTrigger},rt:{s.RightTrigger})");
+        }
+
+        return active;
+    }
+
+    private void SetOperationalMode(OperationalMode mode)
+    {
+        var previous = (OperationalMode)Interlocked.Exchange(ref _operationalMode, (int)mode);
+        if (previous != mode)
+        {
+            _logger.Log(
+                mode is OperationalMode.RecoveryRequired or OperationalMode.Faulted or OperationalMode.EmergencyStopped
+                    ? StructuredLogLevel.Warning
+                    : StructuredLogLevel.Information,
+                "OperationalState",
+                "Transition",
+                $"{previous} -> {mode}",
+                result: mode.ToString());
+        }
+    }
 
     private async Task RemoveAllRealVirtualsInternalAsync(CancellationToken cancellationToken)
     {
         var activeIds = _realViGEmSink.ActiveDeviceIds;
         await _realViGEmSink.RemoveAllAsync(cancellationToken).ConfigureAwait(false);
+        if (activeIds.Count > 0)
+        {
+            _logger.Log(
+                StructuredLogLevel.Information,
+                "VirtualGamepad",
+                "VirtualsRemoved",
+                $"Eliminados {activeIds.Count} dispositivos virtuales.",
+                result: "Removed");
+        }
 
         lock (_gate)
         {

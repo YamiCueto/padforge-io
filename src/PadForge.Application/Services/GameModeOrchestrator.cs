@@ -9,7 +9,8 @@ public static class GameModeOrchestrator
         Func<int, CancellationToken, Task<ExternalProbeResult>> runProbeAsync,
         Func<bool> isEmergencyRequested,
         Func<CancellationToken, Task<StopOperationResult>> runStagedCleanupAsync,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool allowSupervisedRawInputPending = false)
     {
         var routeText = SpanishText.FormatRoutes(routeCount);
         ExternalProbeResult probe;
@@ -35,6 +36,20 @@ public static class GameModeOrchestrator
 
         if (probe.Verdict != ProbeVerdict.Pass)
         {
+            var canRunSupervised = allowSupervisedRawInputPending
+                && probe.Verdict == ProbeVerdict.Inconclusive
+                && string.Equals(probe.Scenario, "GAME_MODE_RAWINPUT_ENUM_VISIBLE", StringComparison.OrdinalIgnoreCase);
+
+            if (canRunSupervised)
+            {
+                return (
+                    true,
+                    OperationalMode.SupervisedDiagnosticActive,
+                    false,
+                    false,
+                    $"Sesión de diagnóstico supervisada (EXPERIMENTAL) activa para {routeText}. La sonda mantuvo INCONCLUSIVE por enumeración RawInput visible; las capas de acceso efectivo quedaron aisladas. NO se declara PASS de aislamiento ni compatibilidad con juegos.");
+            }
+
             var failCleanup = await runStagedCleanupAsync(CancellationToken.None).ConfigureAwait(false);
             var mode = failCleanup.RequiresRecovery ? OperationalMode.RecoveryRequired : OperationalMode.Faulted;
             var label = probe.Verdict switch

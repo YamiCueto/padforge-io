@@ -21,7 +21,9 @@ namespace PadForge.Desktop.ViewModels;
 public sealed class MainViewModel : ObservableObject, IDisposable
 {
     private readonly CaptureSessionService _session;
+    private readonly IStructuredLogger _logger;
     private readonly VirtualLabService _virtualLab;
+    private string _logStatusMessage = "Registro JSONL activo (traza de pulsaciones desactivada por defecto).";
     private readonly JsonProfileStore _profileStore;
     private readonly IDevicePreferencesStore _preferencesStore;
     private readonly DispatcherTimer _timer;
@@ -85,8 +87,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         XInputDiagnosticProbe xinputProbe,
         JsonProfileStore profileStore,
         IDevicePreferencesStore preferencesStore,
-        DeviceIsolationService isolationService)
+        DeviceIsolationService isolationService,
+        IStructuredLogger? logger = null)
     {
+        _logger = logger ?? NullStructuredLogger.Instance;
         _session = new CaptureSessionService(
             simulatedSource,
             gameInputSource,
@@ -96,7 +100,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             virtualSink,
             experimentalViGEmSink,
             xinputProbe,
-            isolationService);
+            isolationService,
+            _logger);
         _virtualLab = new VirtualLabService(experimentalViGEmSink);
         _profileStore = profileStore;
         _preferencesStore = preferencesStore;
@@ -218,6 +223,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         RefreshHidHideCommand = new RelayCommand(RefreshHidHideStatus);
         RecoverIsolationCommand = new RelayCommand(() => _ = RecoverPendingIsolationAsync());
         ApplyGlobalHotkeyCommand = new RelayCommand(() => GlobalHotkeyRegistrationRequested?.Invoke(_globalEmergencyHotkeyText));
+        OpenLogsFolderCommand = new RelayCommand(OpenLogsFolder);
+        ExportDiagnosticsCommand = new RelayCommand(() => _ = ExportDiagnosticsAsync());
+        ClearHistoricalLogsCommand = new RelayCommand(() => _ = ClearHistoricalLogsAsync());
 
         UndoCommand = new RelayCommand(UndoEdit, () => CanUndo);
         RedoCommand = new RelayCommand(RedoEdit, () => CanRedo);
@@ -325,6 +333,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public RelayCommand RecoverIsolationCommand { get; }
 
     public RelayCommand ApplyGlobalHotkeyCommand { get; }
+
+    public RelayCommand OpenLogsFolderCommand { get; }
+
+    public RelayCommand ExportDiagnosticsCommand { get; }
+
+    public RelayCommand ClearHistoricalLogsCommand { get; }
 
     public event Action<string>? GlobalHotkeyRegistrationRequested;
 
@@ -805,7 +819,69 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     public bool IsGameModeActive => _session.IsGameModeActive;
 
+    public bool IsSupervisedDiagnosticActive => _session.IsSupervisedDiagnosticActive;
+
     public bool IsNotGameModeActive => !_session.IsGameModeActive;
+
+    public bool IsRemapTraceEnabled
+    {
+        get => _logger.IsRemapTraceEnabled;
+        set
+        {
+            if (_logger.IsRemapTraceEnabled == value)
+            {
+                return;
+            }
+
+            _logger.IsRemapTraceEnabled = value;
+            _logger.MinimumLevel = value ? StructuredLogLevel.Trace : StructuredLogLevel.Information;
+            _logger.Log(
+                StructuredLogLevel.Information,
+                "Logging",
+                value ? "RemapTraceEnabled" : "RemapTraceDisabled",
+                value ? "Depuración de remapeo activada." : "Depuración de remapeo desactivada.");
+            LogStatusMessage = value
+                ? "Traza de remapeo ACTIVA (nivel Trace en JSONL)."
+                : "Traza de remapeo desactivada (nivel Information).";
+            OnPropertyChanged();
+        }
+    }
+
+    public bool AllowSupervisedDiagnosticSession
+    {
+        get => _session.AllowSupervisedDiagnosticSession;
+        set
+        {
+            if (_session.AllowSupervisedDiagnosticSession == value)
+            {
+                return;
+            }
+
+            _session.AllowSupervisedDiagnosticSession = value;
+            _logger.Log(
+                StructuredLogLevel.Warning,
+                "GameMode",
+                "SupervisedOptionChanged",
+                value
+                    ? "Usuario habilitó sesión de diagnóstico supervisada para RawInput pendiente."
+                    : "Usuario deshabilitó sesión de diagnóstico supervisada.");
+            OnPropertyChanged();
+        }
+    }
+
+    public string LogSessionId => _logger.SessionId;
+
+    public long LogWrittenCount => _logger.WrittenCount;
+
+    public long LogDroppedCount => _logger.DroppedCount;
+
+    public string LogsDirectoryPath => _logger.LogsDirectory;
+
+    public string LogStatusMessage
+    {
+        get => _logStatusMessage;
+        private set => SetProperty(ref _logStatusMessage, value);
+    }
 
     public bool UseHidHideIsolation
     {
@@ -1854,9 +1930,68 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(OperationalDescription));
         OnPropertyChanged(nameof(OperationalTone));
         OnPropertyChanged(nameof(IsGameModeActive));
+        OnPropertyChanged(nameof(IsSupervisedDiagnosticActive));
         OnPropertyChanged(nameof(IsNotGameModeActive));
         OnPropertyChanged(nameof(IsRealRoutingActive));
         OperationalStatusChanged?.Invoke();
+    }
+
+    private void OpenLogsFolder()
+    {
+        try
+        {
+            Directory.CreateDirectory(_logger.LogsDirectory);
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = _logger.LogsDirectory,
+                UseShellExecute = true
+            });
+            LogStatusMessage = $"Carpeta abierta: {_logger.LogsDirectory}";
+        }
+        catch (Exception ex)
+        {
+            LogStatusMessage = $"No se pudo abrir la carpeta de logs: {ex.Message}";
+        }
+    }
+
+    private async Task ExportDiagnosticsAsync()
+    {
+        var dialog = new SaveFileDialog
+        {
+            Filter = "Paquete de diagnóstico (*.zip)|*.zip",
+            FileName = $"padforge-diagnostico-{_logger.SessionId}.zip",
+            Title = "Exportar diagnóstico"
+        };
+        if (dialog.ShowDialog() != true)
+        {
+            return;
+        }
+
+        try
+        {
+            var path = await _logger.ExportDiagnosticBundleAsync(dialog.FileName, CancellationToken.None);
+            LogStatusMessage = $"Diagnóstico exportado: {path}";
+            StatusMessage = LogStatusMessage;
+        }
+        catch (Exception ex)
+        {
+            LogStatusMessage = $"Error exportando diagnóstico: {ex.Message}";
+        }
+    }
+
+    private async Task ClearHistoricalLogsAsync()
+    {
+        try
+        {
+            var deleted = await _logger.ClearHistoricalLogsAsync(CancellationToken.None);
+            LogStatusMessage = $"Registros históricos eliminados: {deleted}. Archivo de sesión actual conservado.";
+            OnPropertyChanged(nameof(LogWrittenCount));
+            OnPropertyChanged(nameof(LogDroppedCount));
+        }
+        catch (Exception ex)
+        {
+            LogStatusMessage = $"Error limpiando registros históricos: {ex.Message}";
+        }
     }
 
     private async Task StartRealRoutingAsync()
@@ -2004,6 +2139,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         XInputDiagnostics = active.Length == 0
             ? "XInput (diagnóstico sin vincular a PnP): 0/4 conectados"
             : $"XInput (diagnóstico sin vincular a PnP): {active.Length}/4 [{string.Join(", ", active)}]";
+        OnPropertyChanged(nameof(LogWrittenCount));
+        OnPropertyChanged(nameof(LogDroppedCount));
     }
 
     private void ToggleSimulation()

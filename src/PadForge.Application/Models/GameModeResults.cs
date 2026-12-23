@@ -9,7 +9,11 @@ public enum ProbeVerdict
     Timeout = 4
 }
 
-public sealed record ExternalProbeResult(ProbeVerdict Verdict, string Message);
+public sealed record ExternalProbeResult(
+    ProbeVerdict Verdict,
+    string Message,
+    string Scenario = "",
+    string? RawDetailsJson = null);
 
 public sealed record StopOperationResult(
     bool Succeeded,

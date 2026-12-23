@@ -1,3 +1,4 @@
+using System.Text.Json;
 using PadForge.Application.Contracts;
 using PadForge.Application.Models;
 using PadForge.Domain;
@@ -9,18 +10,23 @@ public sealed class DeviceIsolationService : IDeviceIsolation
     private readonly IHidHideAdapter _adapter;
     private readonly IIsolationRecoveryStore _recoveryStore;
     private readonly IsolationRecoveryService _recoveryService;
+    private readonly IStructuredLogger _logger;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private IsolationRecoveryRecord? _activeRecord;
 
     public DeviceIsolationService(
         IHidHideAdapter adapter,
         IIsolationRecoveryStore recoveryStore,
-        IsolationRecoveryService recoveryService)
+        IsolationRecoveryService recoveryService,
+        IStructuredLogger? logger = null)
     {
         _adapter = adapter;
         _recoveryStore = recoveryStore;
         _recoveryService = recoveryService;
+        _logger = logger ?? NullStructuredLogger.Instance;
     }
+
+    public bool LastSessionDetectedPreexistingCloak { get; private set; }
 
     public IsolationRecoveryRecord? ActiveRecord => _activeRecord;
 
@@ -118,8 +124,22 @@ public sealed class DeviceIsolationService : IDeviceIsolation
             }
 
             var originalState = await _adapter.GetStateAsync(cancellationToken).ConfigureAwait(false);
+            _logger.Log(
+                StructuredLogLevel.Information,
+                "Isolation",
+                "OriginalStateCaptured",
+                $"Estado original de HidHide capturado (cloak={originalState.IsCloakingEnabled}, inv={originalState.IsInverseCloakEnabled}, apps={originalState.AllowedApplications.Count}, hidden={originalState.HiddenDeviceInstancePaths.Count}).",
+                detailsJson: JsonSerializer.Serialize(new
+                {
+                    originalState.IsCloakingEnabled,
+                    originalState.IsInverseCloakEnabled,
+                    originalState.AllowedApplications,
+                    originalState.HiddenDeviceInstancePaths
+                }));
+
             if (originalState.IsInverseCloakEnabled)
             {
+                _logger.Log(StructuredLogLevel.Warning, "Isolation", "InverseCloakBlocked", "Activación bloqueada: HidHide tiene --inv-on activo.", result: "Blocked");
                 return new IsolationSessionOutcome(
                     false,
                     false,
@@ -131,12 +151,14 @@ public sealed class DeviceIsolationService : IDeviceIsolation
             var resolution = ResolveTargetsPerIdentity(selectedPhysicalIdentities, gamingDevices, ownedVirtualPnpIds);
             if (!resolution.Succeeded)
             {
+                _logger.Log(StructuredLogLevel.Error, "Isolation", "TargetResolutionFailed", resolution.ErrorMessage, result: "Failed");
                 return new IsolationSessionOutcome(false, false, resolution.ErrorMessage, originalState);
             }
 
             var targetsToHide = resolution.AllTargetPaths;
             var addedApps = new List<string>();
             var addedDevices = new List<string>();
+            var preexistingTargets = new List<string>();
             var willEnableCloak = !originalState.IsCloakingEnabled;
 
             if (!originalState.AllowedApplications.Contains(padForgeExecutablePath, StringComparer.OrdinalIgnoreCase))
@@ -150,6 +172,27 @@ public sealed class DeviceIsolationService : IDeviceIsolation
                 {
                     addedDevices.Add(path);
                 }
+                else
+                {
+                    preexistingTargets.Add(path);
+                }
+            }
+
+            LastSessionDetectedPreexistingCloak = originalState.IsCloakingEnabled || preexistingTargets.Count > 0;
+            if (LastSessionDetectedPreexistingCloak)
+            {
+                _logger.Log(
+                    StructuredLogLevel.Warning,
+                    "Isolation",
+                    "PreexistingStateDetected",
+                    $"Configuración preexistente o de propiedad desconocida detectada en HidHide (cloak={originalState.IsCloakingEnabled}, dispositivosYaOcultos={preexistingTargets.Count}). PADFORGE preservará esos cambios al restaurar.",
+                    result: "PreexistingDetected",
+                    detailsJson: JsonSerializer.Serialize(new
+                    {
+                        originalCloak = originalState.IsCloakingEnabled,
+                        preexistingTargets,
+                        selectedInstances = selectedPhysicalIdentities.Select(i => i.InstanceId).ToArray()
+                    }));
             }
 
             var record = new IsolationRecoveryRecord(
@@ -165,6 +208,20 @@ public sealed class DeviceIsolationService : IDeviceIsolation
 
             await _recoveryStore.SaveAsync(record, cancellationToken).ConfigureAwait(false);
             _activeRecord = record;
+            _logger.Log(
+                StructuredLogLevel.Information,
+                "Isolation",
+                "RecoveryRecordSaved",
+                $"Registro de recuperación '{record.SessionId}' persistido antes de modificar HidHide.",
+                detailsJson: JsonSerializer.Serialize(new
+                {
+                    sessionId = record.SessionId,
+                    addedApps,
+                    addedDevices,
+                    targetsToHide,
+                    willEnableCloak,
+                    ownedVirtualIds
+                }));
 
             try
             {
@@ -205,10 +262,29 @@ public sealed class DeviceIsolationService : IDeviceIsolation
                     }
                 }
 
+                var appliedMessage = LastSessionDetectedPreexistingCloak
+                    ? $"Configuración de HidHide aplicada para {SpanishText.FormatDevices(targetsToHide.Count)} ({SpanishText.FormatRoutes(selectedPhysicalIdentities.Count)}). Aviso: se detectó estado previo en HidHide que no se sobrescribirá al restaurar."
+                    : $"Configuración de HidHide aplicada para {SpanishText.FormatDevices(targetsToHide.Count)} ({SpanishText.FormatRoutes(selectedPhysicalIdentities.Count)}).";
+
+                _logger.Log(
+                    StructuredLogLevel.Information,
+                    "Isolation",
+                    "SessionApplied",
+                    appliedMessage,
+                    result: "Applied",
+                    detailsJson: JsonSerializer.Serialize(new
+                    {
+                        sessionId = record.SessionId,
+                        verifiedCloak = verified.IsCloakingEnabled,
+                        targetsToHide,
+                        authorizedApps = verified.AllowedApplications,
+                        preexistingCloakDetected = LastSessionDetectedPreexistingCloak
+                    }));
+
                 return new IsolationSessionOutcome(
                     true,
                     false,
-                    $"Configuración de HidHide aplicada para {SpanishText.FormatDevices(targetsToHide.Count)} ({SpanishText.FormatRoutes(selectedPhysicalIdentities.Count)}).",
+                    appliedMessage,
                     verified);
             }
             catch (Exception ex)

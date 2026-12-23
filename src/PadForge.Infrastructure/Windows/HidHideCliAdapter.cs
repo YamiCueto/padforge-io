@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using PadForge.Application.Contracts;
 using PadForge.Application.Models;
+using PadForge.Application.Services;
 
 namespace PadForge.Infrastructure.Windows;
 
@@ -11,13 +12,18 @@ public sealed class HidHideCliAdapter : IHidHideAdapter
 
     private readonly HidHideInstallationDetector _detector;
     private readonly TimeSpan _commandTimeout;
+    private readonly IStructuredLogger _logger;
     private readonly Queue<IsolationOperationLogEntry> _logs = new();
     private readonly object _logGate = new();
 
-    public HidHideCliAdapter(HidHideInstallationDetector? detector = null, TimeSpan? commandTimeout = null)
+    public HidHideCliAdapter(
+        HidHideInstallationDetector? detector = null,
+        TimeSpan? commandTimeout = null,
+        IStructuredLogger? logger = null)
     {
         _detector = detector ?? new HidHideInstallationDetector();
         _commandTimeout = commandTimeout ?? TimeSpan.FromSeconds(5);
+        _logger = logger ?? NullStructuredLogger.Instance;
     }
 
     public IReadOnlyList<IsolationOperationLogEntry> RecentLogs
@@ -161,6 +167,7 @@ public sealed class HidHideCliAdapter : IHidHideAdapter
             psi.ArgumentList.Add(arg);
         }
 
+        var sw = Stopwatch.StartNew();
         using var process = Process.Start(psi)
             ?? throw new InvalidOperationException("No se pudo iniciar HidHideCLI.exe.");
 
@@ -178,9 +185,12 @@ public sealed class HidHideCliAdapter : IHidHideAdapter
         }
         catch (OperationCanceledException)
         {
+            sw.Stop();
             TryKill(process);
             var reason = cancellationToken.IsCancellationRequested ? "Cancelado por el usuario." : $"Timeout tras {_commandTimeout.TotalSeconds:F1} s.";
-            AddLog(new IsolationOperationLogEntry(DateTimeOffset.UtcNow, string.Join(' ', arguments), -2, false, reason));
+            var cmd = string.Join(' ', arguments);
+            AddLog(new IsolationOperationLogEntry(DateTimeOffset.UtcNow, cmd, -2, false, reason));
+            _logger.Log(StructuredLogLevel.Error, "HidHide", "CliCommandAborted", $"{cmd}: {reason}", sw.Elapsed.TotalMilliseconds, result: "Aborted");
             if (cancellationToken.IsCancellationRequested)
             {
                 throw;
@@ -189,15 +199,25 @@ public sealed class HidHideCliAdapter : IHidHideAdapter
             throw new TimeoutException($"HidHideCLI.exe excedió el tiempo límite ({_commandTimeout.TotalSeconds:F1} s).");
         }
 
+        sw.Stop();
         var stdout = await stdoutTask.ConfigureAwait(false);
         var stderr = await stderrTask.ConfigureAwait(false);
         var ok = process.ExitCode == 0;
+        var commandText = string.Join(' ', arguments);
         AddLog(new IsolationOperationLogEntry(
             DateTimeOffset.UtcNow,
-            string.Join(' ', arguments),
+            commandText,
             process.ExitCode,
             ok,
             ok ? "OK" : (string.IsNullOrWhiteSpace(stderr) ? stdout.Trim() : stderr.Trim())));
+        _logger.Log(
+            ok ? StructuredLogLevel.Debug : StructuredLogLevel.Error,
+            "HidHide",
+            "CliCommand",
+            $"{commandText} (exit={process.ExitCode})",
+            sw.Elapsed.TotalMilliseconds,
+            result: ok ? "OK" : "Error",
+            detailsJson: ok ? null : JsonSerializer.Serialize(new { stdout = stdout.Trim(), stderr = stderr.Trim(), exitCode = process.ExitCode }));
 
         if (!ok)
         {
