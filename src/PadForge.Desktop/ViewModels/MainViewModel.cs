@@ -2050,14 +2050,16 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        var outcome = await _session.Isolation.ExplicitRestoreBaselineAsync(
+        var outcome = await _session.RestoreOrphanBaselineAsync(
             diagnosis.HiddenDeviceInstancePaths,
             disableCloak: diagnosis.IsCloakingEnabled,
+            allowForeignReset: true,
             CancellationToken.None);
         IsolationRecoveryStatus = outcome.Message;
         StatusMessage = outcome.Message;
         HasPendingRecovery = outcome.RequiresRecovery;
         HasOrphanHidHideState = !outcome.Succeeded;
+        NotifyOperationalStatusChanged();
         RefreshHidHideStatus();
     }
 
@@ -2269,9 +2271,14 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         StatusMessage = "Todas las salidas en vista previa fueron neutralizadas.";
     }
 
-    public void Dispose()
+    public StopOperationResult ShutdownAndDispose()
     {
         _timer.Stop();
-        _session.Dispose();
+        return _session.ShutdownAndDispose();
+    }
+
+    public void Dispose()
+    {
+        _ = ShutdownAndDispose();
     }
 }

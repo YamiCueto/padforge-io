@@ -45,7 +45,9 @@ public partial class App : System.Windows.Application
         DispatcherUnhandledException += OnDispatcherUnhandledException;
         TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
 
-        var profilesDir = ResolveProfilesDirectory();
+        var profilesDir = DistributionPaths.ResolveMutableProfilesDirectory(
+            AppContext.BaseDirectory,
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
         var preferencesPath = Path.Combine(profilesDir, "state", "device-preferences.json");
 
         _logger = new JsonlFileLogger();
@@ -109,9 +111,35 @@ public partial class App : System.Windows.Application
         try
         {
             _activationCts?.Cancel();
-            _mainViewModel?.Dispose();
+            var stopResult = _mainViewModel?.ShutdownAndDispose();
             sw.Stop();
-            _logger?.Log(StructuredLogLevel.Information, "App", "ShutdownCompleted", $"Cierre completado ({reason}).", sw.Elapsed.TotalMilliseconds, result: "OK");
+            var ok = stopResult is null || (stopResult.Succeeded && !stopResult.RequiresRecovery);
+            var resultTag = stopResult is null
+                ? "OK"
+                : (ok ? "OK" : (stopResult.RequiresRecovery ? "RecoveryRequired" : "Incomplete"));
+            var message = stopResult is null
+                ? $"Cierre completado ({reason})."
+                : $"Cierre finalizado ({reason}): {stopResult.SummaryMessage}";
+            _logger?.Log(
+                ok ? StructuredLogLevel.Information : (stopResult!.RequiresRecovery ? StructuredLogLevel.Critical : StructuredLogLevel.Error),
+                "App",
+                "ShutdownCompleted",
+                message,
+                sw.Elapsed.TotalMilliseconds,
+                result: resultTag,
+                detailsJson: stopResult is null
+                    ? null
+                    : System.Text.Json.JsonSerializer.Serialize(new
+                    {
+                        stopResult.Succeeded,
+                        stopResult.RequiresRecovery,
+                        stopResult.EngineStoppedSucceeded,
+                        stopResult.NeutralizeSucceeded,
+                        stopResult.VirtualsRemovedSucceeded,
+                        stopResult.HidHideRestoredSucceeded,
+                        stopResult.RemainingVirtualCount,
+                        stopResult.Errors
+                    }));
         }
         catch (Exception ex)
         {
@@ -178,22 +206,5 @@ public partial class App : System.Windows.Application
         FlushLoggerBounded();
         _logger.Dispose();
         _logger = null;
-    }
-
-    private static string ResolveProfilesDirectory()
-    {
-        var current = new DirectoryInfo(AppContext.BaseDirectory);
-        for (var i = 0; i < 6 && current is not null; i++)
-        {
-            var candidate = Path.Combine(current.FullName, "profiles");
-            if (Directory.Exists(candidate))
-            {
-                return candidate;
-            }
-
-            current = current.Parent;
-        }
-
-        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PADFORGE-IO", "profiles");
     }
 }

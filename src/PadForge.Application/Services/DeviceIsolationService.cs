@@ -7,6 +7,7 @@ namespace PadForge.Application.Services;
 
 public sealed class DeviceIsolationService : IDeviceIsolation
 {
+    private static readonly TimeSpan GateAcquireTimeout = TimeSpan.FromSeconds(5);
     private readonly IHidHideAdapter _adapter;
     private readonly IIsolationRecoveryStore _recoveryStore;
     private readonly IsolationRecoveryService _recoveryService;
@@ -34,13 +35,69 @@ public sealed class DeviceIsolationService : IDeviceIsolation
 
     public HidHideInstallationInfo DetectInstallation() => _adapter.DetectInstallation();
 
-    public Task<IsolationRecoveryRecord?> GetPendingRecoveryAsync(CancellationToken cancellationToken) =>
-        _recoveryService.GetPendingRecordAsync(cancellationToken);
+    public async Task<IsolationRecoveryRecord?> GetPendingRecoveryAsync(CancellationToken cancellationToken)
+    {
+        var entered = await _gate.WaitAsync(GateAcquireTimeout, cancellationToken).ConfigureAwait(false);
+        if (!entered)
+        {
+            return null;
+        }
 
-    public Task<IsolationSessionOutcome> RecoverPendingAsync(CancellationToken cancellationToken) =>
-        _recoveryService.RecoverPendingAsync(cancellationToken);
+        try
+        {
+            return await _recoveryService.GetPendingRecordAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<IsolationSessionOutcome> RecoverPendingAsync(CancellationToken cancellationToken)
+    {
+        var entered = await _gate.WaitAsync(GateAcquireTimeout, cancellationToken).ConfigureAwait(false);
+        if (!entered)
+        {
+            return new IsolationSessionOutcome(false, true, "No se pudo adquirir bloqueo de aislamiento (timeout).", null);
+        }
+
+        try
+        {
+            var outcome = await _recoveryService.RecoverPendingAsync(cancellationToken).ConfigureAwait(false);
+            if (outcome.Succeeded)
+            {
+                _activeRecord = null;
+            }
+
+            return outcome;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
 
     public async Task<HidHideOrphanDiagnosis> DiagnoseOrphanStateAsync(
+        string? padForgeExecutablePath,
+        CancellationToken cancellationToken)
+    {
+        var entered = await _gate.WaitAsync(GateAcquireTimeout, cancellationToken).ConfigureAwait(false);
+        if (!entered)
+        {
+            return new HidHideOrphanDiagnosis(false, false, false, false, null, false, [], [], [], "Timeout adquiriendo bloqueo de aislamiento.");
+        }
+
+        try
+        {
+            return await DiagnoseOrphanStateCoreAsync(padForgeExecutablePath, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private async Task<HidHideOrphanDiagnosis> DiagnoseOrphanStateCoreAsync(
         string? padForgeExecutablePath,
         CancellationToken cancellationToken)
     {
@@ -113,21 +170,79 @@ public sealed class DeviceIsolationService : IDeviceIsolation
     public async Task<IsolationSessionOutcome> ExplicitRestoreBaselineAsync(
         IReadOnlyList<string> devicesToUnhide,
         bool disableCloak,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool allowForeignReset = false)
     {
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var entered = await _gate.WaitAsync(GateAcquireTimeout, cancellationToken).ConfigureAwait(false);
+        if (!entered)
+        {
+            return new IsolationSessionOutcome(false, true, "No se pudo adquirir bloqueo de aislamiento para restaurar estado base.", null);
+        }
+
         try
         {
+            var pending = await _recoveryStore.LoadAsync(cancellationToken).ConfigureAwait(false);
+            var activeOrPending = _activeRecord ?? (pending is { IsCompleted: false } ? pending : null);
+
+            IsolationStateSnapshot liveState;
+            try
+            {
+                liveState = await _adapter.GetStateAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                var readErr = $"No se pudo revalidar el estado actual de HidHide: {ex.Message}";
+                _logger.Log(StructuredLogLevel.Error, "IsolationRecovery", "ExplicitBaselineReadFailed", readErr, result: "RecoveryRequired");
+                return new IsolationSessionOutcome(false, true, readErr, null);
+            }
+
+            if (disableCloak && !allowForeignReset)
+            {
+                var ownedCloakChange = activeOrPending is { ChangedCloakState: true };
+                if (!ownedCloakChange)
+                {
+                    return new IsolationSessionOutcome(
+                        false,
+                        activeOrPending is not null,
+                        "Bloqueado: no se desactivará el ocultamiento global de HidHide sin autorización explícita porque no fue activado por la sesión actual.",
+                        liveState);
+                }
+            }
+
+            var requestedDistinct = devicesToUnhide
+                .Where(p => !string.IsNullOrWhiteSpace(p))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+
+            if (!allowForeignReset)
+            {
+                var ownedDevices = activeOrPending is null
+                    ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                    : new HashSet<string>(activeOrPending.AddedHiddenDevices, StringComparer.OrdinalIgnoreCase);
+
+                var foreignRequested = requestedDistinct.Where(d => !ownedDevices.Contains(d)).ToArray();
+                if (foreignRequested.Length > 0)
+                {
+                    return new IsolationSessionOutcome(
+                        false,
+                        activeOrPending is not null,
+                        $"Bloqueado: intento de mostrar {foreignRequested.Length} dispositivo(s) ajenos sin autorización explícita.",
+                        liveState);
+                }
+            }
+
             var errors = new List<string>();
             _logger.Log(
                 StructuredLogLevel.Warning,
                 "IsolationRecovery",
                 "ExplicitBaselineRestoreStarted",
-                $"Restauración explícita confirmada por usuario (disableCloak={disableCloak}, dispositivos={devicesToUnhide.Count}).",
-                detailsJson: JsonSerializer.Serialize(new { disableCloak, devicesToUnhide }));
+                $"Restauración explícita (disableCloak={disableCloak}, allowForeignReset={allowForeignReset}, dispositivos={requestedDistinct.Length}).",
+                detailsJson: JsonSerializer.Serialize(new { disableCloak, allowForeignReset, devicesToUnhide = requestedDistinct }));
 
-            if (disableCloak)
+            var mutated = false;
+            if (disableCloak && liveState.IsCloakingEnabled)
             {
+                mutated = true;
                 try
                 {
                     await _adapter.SetCloakingEnabledAsync(false, cancellationToken).ConfigureAwait(false);
@@ -138,8 +253,13 @@ public sealed class DeviceIsolationService : IDeviceIsolation
                 }
             }
 
-            foreach (var path in devicesToUnhide.Where(p => !string.IsNullOrWhiteSpace(p)).Distinct(StringComparer.OrdinalIgnoreCase))
+            var targetsPresent = requestedDistinct
+                .Where(path => liveState.HiddenDeviceInstancePaths.Contains(path, StringComparer.OrdinalIgnoreCase))
+                .ToArray();
+
+            foreach (var path in targetsPresent)
             {
+                mutated = true;
                 try
                 {
                     await _adapter.UnhideDeviceAsync(path, cancellationToken).ConfigureAwait(false);
@@ -150,13 +270,32 @@ public sealed class DeviceIsolationService : IDeviceIsolation
                 }
             }
 
-            var verified = await _adapter.GetStateAsync(cancellationToken).ConfigureAwait(false);
+            IsolationStateSnapshot verified;
+            if (!mutated)
+            {
+                verified = liveState;
+            }
+            else
+            {
+                try
+                {
+                    verified = await _adapter.GetStateAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    errors.Add($"No se pudo verificar el estado tras restaurar: {ex.Message}");
+                    var failMsg = string.Join(" ", errors);
+                    _logger.Log(StructuredLogLevel.Error, "IsolationRecovery", "ExplicitBaselineVerifyFailed", failMsg, result: "RecoveryRequired");
+                    return new IsolationSessionOutcome(false, true, failMsg, null);
+                }
+            }
+
             if (disableCloak && verified.IsCloakingEnabled)
             {
                 errors.Add("HidHide aún informa --cloak-on tras intentar desactivarlo.");
             }
 
-            foreach (var path in devicesToUnhide.Where(p => !string.IsNullOrWhiteSpace(p)))
+            foreach (var path in requestedDistinct)
             {
                 if (verified.HiddenDeviceInstancePaths.Contains(path, StringComparer.OrdinalIgnoreCase))
                 {
@@ -164,11 +303,27 @@ public sealed class DeviceIsolationService : IDeviceIsolation
                 }
             }
 
+            if (activeOrPending is not null)
+            {
+                foreach (var app in activeOrPending.AddedApplications)
+                {
+                    if (!activeOrPending.OriginalState.AllowedApplications.Contains(app, StringComparer.OrdinalIgnoreCase)
+                        && verified.AllowedApplications.Contains(app, StringComparer.OrdinalIgnoreCase))
+                    {
+                        errors.Add($"Aplicación propia aún registrada en HidHide: {app}");
+                    }
+                }
+            }
+
             if (errors.Count == 0)
             {
-                await _recoveryStore.DeleteAsync(cancellationToken).ConfigureAwait(false);
+                if (pending is not null)
+                {
+                    await _recoveryStore.DeleteAsync(cancellationToken).ConfigureAwait(false);
+                }
+
                 _activeRecord = null;
-                var msg = "Estado base de HidHide restaurado y verificado explícitamente (aplicaciones autorizadas preservadas).";
+                var msg = "Estado base de HidHide restaurado y verificado explícitamente (aplicaciones externas preservadas).";
                 _logger.Log(StructuredLogLevel.Information, "IsolationRecovery", "ExplicitBaselineRestoreCompleted", msg, result: "Restored");
                 return new IsolationSessionOutcome(true, false, msg, verified);
             }
@@ -222,9 +377,29 @@ public sealed class DeviceIsolationService : IDeviceIsolation
         IReadOnlyList<string> ownedVirtualIds,
         CancellationToken cancellationToken)
     {
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var entered = await _gate.WaitAsync(GateAcquireTimeout, cancellationToken).ConfigureAwait(false);
+        if (!entered)
+        {
+            return new IsolationSessionOutcome(false, false, "No se pudo adquirir bloqueo de aislamiento (timeout).", null);
+        }
+
         try
         {
+            if (_activeRecord is not null)
+            {
+                var activeMsg = $"Bloqueado: ya existe una sesión de aislamiento activa ('{_activeRecord.SessionId}'). Finalízala antes de iniciar otra.";
+                _logger.Log(StructuredLogLevel.Warning, "Isolation", "DuplicateSessionBlocked", activeMsg, result: "Blocked");
+                return new IsolationSessionOutcome(false, false, activeMsg, null);
+            }
+
+            var pending = await _recoveryStore.LoadAsync(cancellationToken).ConfigureAwait(false);
+            if (pending is { IsCompleted: false })
+            {
+                var pendingMsg = $"Bloqueado: existe un registro de recuperación pendiente ('{pending.SessionId}'). Recupéralo antes de iniciar una nueva sesión.";
+                _logger.Log(StructuredLogLevel.Warning, "Isolation", "PendingRecoveryBlocked", pendingMsg, result: "Blocked");
+                return new IsolationSessionOutcome(false, true, pendingMsg, null);
+            }
+
             var install = _adapter.DetectInstallation();
             if (!install.IsInstalled)
             {
@@ -453,8 +628,12 @@ public sealed class DeviceIsolationService : IDeviceIsolation
     public async Task<IsolationSessionOutcome> EndSessionAsync(CancellationToken cancellationToken)
     {
         using var boundedCts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
-        var waitToken = cancellationToken.CanBeCanceled ? boundedCts.Token : cancellationToken;
-        await _gate.WaitAsync(waitToken).ConfigureAwait(false);
+        var entered = await _gate.WaitAsync(TimeSpan.FromSeconds(5), boundedCts.Token).ConfigureAwait(false);
+        if (!entered)
+        {
+            return new IsolationSessionOutcome(false, true, "Timeout adquiriendo bloqueo de aislamiento para finalizar sesión.", null);
+        }
+
         try
         {
             var record = _activeRecord ?? await _recoveryStore.LoadAsync(boundedCts.Token).ConfigureAwait(false);

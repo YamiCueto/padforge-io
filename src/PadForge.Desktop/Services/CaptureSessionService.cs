@@ -7,6 +7,7 @@ using PadForge.Application.Services;
 using PadForge.Desktop.ViewModels;
 using PadForge.Domain;
 using PadForge.Infrastructure.Identity;
+using PadForge.Infrastructure.Persistence;
 using PadForge.Infrastructure.Simulation;
 using PadForge.Infrastructure.Windows;
 
@@ -134,10 +135,53 @@ public sealed class CaptureSessionService : IDisposable
 
     public async Task<IsolationSessionOutcome> RecoverPendingIsolationAsync(CancellationToken cancellationToken = default)
     {
-        await _sessionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var entered = await _sessionGate.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
+        if (!entered)
+        {
+            return new IsolationSessionOutcome(false, true, "No se pudo adquirir bloqueo de sesión para recuperar aislamiento (timeout).", null);
+        }
+
         try
         {
+            if (IsRealRoutingActive || IsGameModeActive || IsSupervisedDiagnosticActive)
+            {
+                return new IsolationSessionOutcome(false, true, "Bloqueado: detén primero el enrutamiento o modo juego activo antes de ejecutar recuperación manual.", null);
+            }
+
             var outcome = await _isolationService.RecoverPendingAsync(cancellationToken).ConfigureAwait(false);
+            SetOperationalMode(outcome.Succeeded ? OperationalMode.Preview : OperationalMode.RecoveryRequired);
+            return outcome;
+        }
+        finally
+        {
+            _sessionGate.Release();
+        }
+    }
+
+    public async Task<IsolationSessionOutcome> RestoreOrphanBaselineAsync(
+        IReadOnlyList<string> devicesToUnhide,
+        bool disableCloak,
+        bool allowForeignReset,
+        CancellationToken cancellationToken = default)
+    {
+        var entered = await _sessionGate.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
+        if (!entered)
+        {
+            return new IsolationSessionOutcome(false, true, "No se pudo adquirir bloqueo de sesión para restaurar estado base (timeout).", null);
+        }
+
+        try
+        {
+            if (IsRealRoutingActive || IsGameModeActive || IsSupervisedDiagnosticActive)
+            {
+                return new IsolationSessionOutcome(false, true, "Bloqueado: detén primero el enrutamiento activo antes de restaurar el estado base de HidHide.", null);
+            }
+
+            var outcome = await _isolationService.ExplicitRestoreBaselineAsync(
+                devicesToUnhide,
+                disableCloak,
+                cancellationToken,
+                allowForeignReset).ConfigureAwait(false);
             SetOperationalMode(outcome.Succeeded ? OperationalMode.Preview : OperationalMode.RecoveryRequired);
             return outcome;
         }
@@ -660,22 +704,8 @@ public sealed class CaptureSessionService : IDisposable
         }
     }
 
-    private static string? ResolveIsolationProbePath()
-    {
-        var current = new DirectoryInfo(AppContext.BaseDirectory);
-        for (var i = 0; i < 6 && current is not null; i++)
-        {
-            var candidate = Path.Combine(current.FullName, "tools", "PadForge.IsolationProbe", "bin", "Release", "net10.0-windows", "PadForge.IsolationProbe.exe");
-            if (File.Exists(candidate))
-            {
-                return candidate;
-            }
-
-            current = current.Parent;
-        }
-
-        return null;
-    }
+    private static string? ResolveIsolationProbePath() =>
+        DistributionPaths.ResolveIsolationProbePath(AppContext.BaseDirectory);
 
     private RemappingCoordinator CreateGameInputCoordinator()
     {
@@ -743,21 +773,66 @@ public sealed class CaptureSessionService : IDisposable
         }
     }
 
-    public void Dispose()
+    public StopOperationResult? LastStopResult { get; private set; }
+
+    public StopOperationResult ShutdownAndDispose()
     {
         if (_disposed)
         {
-            return;
+            return LastStopResult ?? new StopOperationResult(true, false, true, true, true, true, 0, [], "Ya detenido.");
         }
 
         _disposed = true;
-        EmergencyStopAsync(CancellationToken.None).GetAwaiter().GetResult();
-        _previewEngine.Dispose();
-        _realRoutingEngine.Dispose();
-        _previewSink.NeutralizeAllAsync(CancellationToken.None).GetAwaiter().GetResult();
-        _realViGEmSink.Dispose();
-        _gameInputSource.Dispose();
-        _directHidSource.Dispose();
-        _sessionGate.Dispose();
+        StopOperationResult stopResult;
+        var extraErrors = new List<string>();
+
+        try
+        {
+            stopResult = EmergencyStopAsync(CancellationToken.None).GetAwaiter().GetResult();
+        }
+        catch (Exception ex)
+        {
+            extraErrors.Add($"EmergencyStop: {ex.Message}");
+            stopResult = new StopOperationResult(false, true, false, false, false, false, -1, [ex.Message], $"Error durante parada de emergencia: {ex.Message}");
+        }
+
+        TryDisposeStage(() => _previewEngine.Dispose(), "PreviewEngine", extraErrors);
+        TryDisposeStage(() => _realRoutingEngine.Dispose(), "RealRoutingEngine", extraErrors);
+        TryDisposeStage(() => _previewSink.NeutralizeAllAsync(CancellationToken.None).GetAwaiter().GetResult(), "PreviewSink", extraErrors);
+        TryDisposeStage(() => _realViGEmSink.Dispose(), "ViGEmSink", extraErrors);
+        TryDisposeStage(() => _gameInputSource.Dispose(), "GameInputSource", extraErrors);
+        TryDisposeStage(() => _directHidSource.Dispose(), "DirectHidSource", extraErrors);
+        TryDisposeStage(() => _sessionGate.Dispose(), "SessionGate", extraErrors);
+
+        if (extraErrors.Count > 0)
+        {
+            var combined = stopResult.Errors.Concat(extraErrors).ToArray();
+            stopResult = stopResult with
+            {
+                Succeeded = false,
+                Errors = combined,
+                SummaryMessage = $"{stopResult.SummaryMessage} | Etapas con error: {string.Join(" | ", extraErrors)}"
+            };
+        }
+
+        LastStopResult = stopResult;
+        return stopResult;
+    }
+
+    private static void TryDisposeStage(Action action, string stageName, List<string> errors)
+    {
+        try
+        {
+            action();
+        }
+        catch (Exception ex)
+        {
+            errors.Add($"{stageName}: {ex.Message}");
+        }
+    }
+
+    public void Dispose()
+    {
+        _ = ShutdownAndDispose();
     }
 }

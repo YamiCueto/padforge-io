@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using System.Threading.Channels;
@@ -200,13 +201,16 @@ public sealed class JsonlFileLogger : IStructuredLogger, IDisposable
                 minimumLevel = MinimumLevel.ToString(),
                 remapTraceEnabled = IsRemapTraceEnabled,
                 anonymizedIdentities = anonymize,
+                pseudonymizationNote = anonymize
+                    ? "Seudonimización determinista SHA-256 sin secreto (anon-xxxxxxxxxx): oculta rutas e identificadores directos, pero mantiene correlación interna entre eventos y no garantiza anonimato irreversible frente a fuerza bruta."
+                    : "Exportación sin seudonimización.",
                 appVersion = context?.AppVersion ?? typeof(JsonlFileLogger).Assembly.GetName().Version?.ToString() ?? "unknown",
                 dotNetVersion = context?.DotNetVersion ?? Environment.Version.ToString(),
                 osVersion = context?.OsVersion ?? Environment.OSVersion.VersionString,
                 operationalMode = context?.OperationalMode ?? "Unknown",
-                hidHideSummary = context?.HidHideSummary ?? "N/A",
+                hidHideSummary = anonymize && context?.HidHideSummary is not null ? ScrubFreeText(context.HidHideSummary) : context?.HidHideSummary ?? "N/A",
                 activeProfiles = context?.ActiveProfiles ?? [],
-                engineMetricsSummary = context?.EngineMetricsSummary ?? "N/A"
+                engineMetricsSummary = anonymize && context?.EngineMetricsSummary is not null ? ScrubFreeText(context.EngineMetricsSummary) : context?.EngineMetricsSummary ?? "N/A"
             };
             await File.WriteAllTextAsync(
                 Path.Combine(tempCopyDir, "summary.json"),
@@ -225,26 +229,153 @@ public sealed class JsonlFileLogger : IStructuredLogger, IDisposable
         }
     }
 
+    private static readonly Regex FreeTextIdPattern = new(
+        @"(?:virtual:)?(?:loc:[^""\\,}\s\]]+|serial:[^""\\,}\s\]]+|(?:USB|HID|ROOT|VHF)[\\#][^""\s,}\]]+|[A-Za-z]:\\Users\\[^\\""\s,}\]]+)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly HashSet<string> SensitivePropertyNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "physicalIdentity",
+        "virtualIdentity",
+        "InstanceId",
+        "ParentInstanceId",
+        "PersistentKey",
+        "RawInputPhysicalPaths",
+        "HiddenDeviceInstancePaths",
+        "AllowedApplications",
+        "selectedInstances",
+        "targetsToHide",
+        "preexistingTargets",
+        "authorizedApps",
+        "foreignApps",
+        "addedDevices",
+        "addedApplications",
+        "ProcessPath"
+    };
+
     private static string AnonymizeJsonlContent(string raw)
     {
         var lines = raw.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
         var sb = new StringBuilder(raw.Length);
-        var idPattern = new Regex(@"(?:virtual:)?(?:loc:[^""\\,}\s]+|serial:[^""\\,}\s]+|(?:USB|HID|ROOT|VHF)\\\\?[^""\s,}\]]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         foreach (var line in lines)
         {
             try
             {
-                var scrubbed = idPattern.Replace(line, m => HashToken(m.Value));
-                sb.AppendLine(scrubbed);
+                var node = JsonNode.Parse(line);
+                if (node is null)
+                {
+                    sb.AppendLine("{\"eventName\":\"AnonymizationRedacted\",\"level\":\"Warning\",\"message\":\"Línea omitida porque no pudo parsearse como JSON válido.\"}");
+                    continue;
+                }
+
+                ScrubJsonNode(node, parentPropertyName: null);
+                sb.AppendLine(node.ToJsonString(JsonOptions));
             }
             catch
             {
-                sb.AppendLine(line);
+                sb.AppendLine("{\"eventName\":\"AnonymizationRedacted\",\"level\":\"Warning\",\"message\":\"Línea omitida porque falló la seudonimización segura.\"}");
             }
         }
 
         return sb.ToString();
+    }
+
+    private static void ScrubJsonNode(JsonNode node, string? parentPropertyName)
+    {
+        if (node is JsonObject obj)
+        {
+            var keys = obj.Select(kv => kv.Key).ToArray();
+            foreach (var key in keys)
+            {
+                var child = obj[key];
+                if (child is null)
+                {
+                    continue;
+                }
+
+                if (string.Equals(key, "detailsJson", StringComparison.OrdinalIgnoreCase) && child is JsonValue dv && dv.TryGetValue<string>(out var embedded))
+                {
+                    obj[key] = ScrubEmbeddedJsonOrText(embedded);
+                    continue;
+                }
+
+                if (child is JsonValue val && val.TryGetValue<string>(out var str))
+                {
+                    obj[key] = SensitivePropertyNames.Contains(key) ? HashToken(str) : ScrubFreeText(str);
+                }
+                else
+                {
+                    ScrubJsonNode(child, key);
+                }
+            }
+        }
+        else if (node is JsonArray arr)
+        {
+            var forceHash = parentPropertyName is not null && SensitivePropertyNames.Contains(parentPropertyName);
+            for (var i = 0; i < arr.Count; i++)
+            {
+                var item = arr[i];
+                if (item is null)
+                {
+                    continue;
+                }
+
+                if (item is JsonValue val && val.TryGetValue<string>(out var str))
+                {
+                    arr[i] = forceHash ? HashToken(str) : ScrubFreeText(str);
+                }
+                else
+                {
+                    ScrubJsonNode(item, parentPropertyName);
+                }
+            }
+        }
+    }
+
+    private static string ScrubEmbeddedJsonOrText(string embedded)
+    {
+        var trimmed = embedded.TrimStart();
+        if (trimmed.StartsWith('{') || trimmed.StartsWith('['))
+        {
+            try
+            {
+                var parsed = JsonNode.Parse(embedded);
+                if (parsed is not null)
+                {
+                    ScrubJsonNode(parsed, parentPropertyName: null);
+                    return parsed.ToJsonString(JsonOptions);
+                }
+            }
+            catch
+            {
+                return "{\"redacted\":true}";
+            }
+        }
+
+        return ScrubFreeText(embedded);
+    }
+
+    private static string ScrubFreeText(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return text;
+        }
+
+        return FreeTextIdPattern.Replace(text, m =>
+        {
+            var value = m.Value;
+            if (value.Contains(@"\Users\", StringComparison.OrdinalIgnoreCase))
+            {
+                var idx = value.IndexOf(@"\Users\", StringComparison.OrdinalIgnoreCase);
+                var prefix = value[..(idx + 7)];
+                var user = value[(idx + 7)..];
+                return $"{prefix}{HashToken(user)}";
+            }
+
+            return HashToken(value);
+        });
     }
 
     private static string HashToken(string value)

@@ -5,6 +5,7 @@ using PadForge.Application.Models;
 using PadForge.Application.Services;
 using PadForge.Domain;
 using PadForge.Infrastructure.Logging;
+using PadForge.Infrastructure.Persistence;
 
 namespace PadForge.UnitTests;
 
@@ -184,12 +185,35 @@ public sealed class Sprint43StabilizationTests
         Assert.Single(diagnosis.ForeignApplications);
         Assert.True(adapter.State.IsCloakingEnabled);
 
-        var restored = await service.ExplicitRestoreBaselineAsync(diagnosis.HiddenDeviceInstancePaths, disableCloak: true, CancellationToken.None);
+        var blockedWithoutAuth = await service.ExplicitRestoreBaselineAsync(diagnosis.HiddenDeviceInstancePaths, disableCloak: true, CancellationToken.None, allowForeignReset: false);
+        Assert.False(blockedWithoutAuth.Succeeded);
+        Assert.True(adapter.State.IsCloakingEnabled);
+        Assert.NotNull(await store.LoadAsync(CancellationToken.None));
+
+        var restored = await service.ExplicitRestoreBaselineAsync(diagnosis.HiddenDeviceInstancePaths, disableCloak: true, CancellationToken.None, allowForeignReset: true);
         Assert.True(restored.Succeeded);
         Assert.False(adapter.State.IsCloakingEnabled);
         Assert.Empty(adapter.State.HiddenDeviceInstancePaths);
         Assert.Contains("C:\\Program Files\\Foreign\\app.exe", adapter.State.AllowedApplications);
         Assert.Null(await store.LoadAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task ExplicitRestoreBaseline_WhenVerificationThrows_RetainsRecoveryRecord()
+    {
+        var state = new IsolationStateSnapshot(true, false, [], ["HID\\DEV1"], DateTimeOffset.UtcNow);
+        var adapter = new CountingFakeHidHideAdapter(state, [], throwOnNthGetState: 2);
+        var store = new InMemoryRecoveryStore();
+        var pending = new IsolationRecoveryRecord("p-fail", DateTimeOffset.UtcNow, 1, state, [], [], [], false, false);
+        await store.SaveAsync(pending, CancellationToken.None);
+
+        var recovery = new IsolationRecoveryService(adapter, store);
+        var service = new DeviceIsolationService(adapter, store, recovery);
+
+        var outcome = await service.ExplicitRestoreBaselineAsync(["HID\\DEV1"], disableCloak: true, CancellationToken.None, allowForeignReset: true);
+        Assert.False(outcome.Succeeded);
+        Assert.True(outcome.RequiresRecovery);
+        Assert.NotNull(await store.LoadAsync(CancellationToken.None));
     }
 
     [Fact]
@@ -204,20 +228,22 @@ public sealed class Sprint43StabilizationTests
                 StructuredLogLevel.Trace,
                 "RemapTrace",
                 "InputTransformed",
-                "IN=[X] -> OUT=[Y] USB\\VID_045E&PID_028E\\000000000001",
+                "IN=[X] -> OUT=[Y] USB\\VID_045E&PID_028E\\000000000001 C:\\Users\\SecretUser\\AppData\\Local",
                 durationMs: 0.08,
                 physicalIdentity: "loc:PCIROOT(80)#PCI(1400)#USBROOT(0)#USB(2)",
                 virtualIdentity: "virtual:loc:PCIROOT(80)#PCI(1400)#USBROOT(0)#USB(2)",
                 profileId: "data-frog-s80-efootball",
-                result: "OK");
+                result: "OK",
+                detailsJson: "{\"HiddenDeviceInstancePaths\":[\"HID\\\\VID_045E&PID_028E&IG_00\\\\7&350bb584&0&0000\"],\"AllowedApplications\":[\"C:\\\\Users\\\\SecretUser\\\\PadForge.Desktop.exe\"]}");
             await logger.FlushAsync();
+            await File.WriteAllTextAsync(Path.Combine(tempDir, "corrupt-prev.jsonl"), "{CORRUPT_RAW_SECRET_USB\\VID_045E&PID_028E\\9999\n");
 
             var ctx = new DiagnosticExportContext(
-                "0.4.3.0",
+                "0.4.3.1",
                 "10.0.15",
                 "Microsoft Windows NT 10.0.26300.0",
                 "Preview",
-                "HidHide 1.5.230",
+                "HidHide C:\\Users\\SecretUser\\HidHideCLI.exe",
                 ["data-frog-s80-efootball"],
                 "p95=0.12 ms",
                 AnonymizeIdentities: true);
@@ -228,15 +254,22 @@ public sealed class Sprint43StabilizationTests
             var summaryEntry = zip.GetEntry("summary.json");
             Assert.NotNull(summaryEntry);
             using var summaryDoc = JsonDocument.Parse(new StreamReader(summaryEntry.Open()).ReadToEnd());
-            Assert.Equal("0.4.3.0", summaryDoc.RootElement.GetProperty("appVersion").GetString());
+            Assert.Equal("0.4.3.1", summaryDoc.RootElement.GetProperty("appVersion").GetString());
             Assert.Equal("Preview", summaryDoc.RootElement.GetProperty("operationalMode").GetString());
             Assert.True(summaryDoc.RootElement.GetProperty("anonymizedIdentities").GetBoolean());
+            Assert.True(summaryDoc.RootElement.TryGetProperty("pseudonymizationNote", out _));
+            Assert.DoesNotContain("SecretUser", summaryDoc.RootElement.GetProperty("hidHideSummary").GetString() ?? string.Empty);
             Assert.Equal("p95=0.12 ms", summaryDoc.RootElement.GetProperty("engineMetricsSummary").GetString());
 
-            var logEntry = zip.Entries.Single(e => e.Name.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase));
-            var scrubbed = new StreamReader(logEntry.Open()).ReadToEnd();
+            var scrubbed = string.Join("\n", zip.Entries
+                .Where(e => e.Name.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase))
+                .Select(e => new StreamReader(e.Open()).ReadToEnd()));
             Assert.DoesNotContain("PCIROOT(80)", scrubbed);
             Assert.DoesNotContain("000000000001", scrubbed);
+            Assert.DoesNotContain("350bb584", scrubbed);
+            Assert.DoesNotContain("SecretUser", scrubbed);
+            Assert.DoesNotContain("CORRUPT_RAW_SECRET", scrubbed);
+            Assert.Contains("AnonymizationRedacted", scrubbed);
             Assert.Contains("anon-", scrubbed);
             Assert.Contains("virtual:anon-", scrubbed);
             Assert.Contains("data-frog-s80-efootball", scrubbed);
@@ -253,10 +286,11 @@ public sealed class Sprint43StabilizationTests
     }
 
     [Fact]
-    public async Task DeviceIsolationService_ConcurrentBeginSession_SerializesWithoutCorruption()
+    public async Task DeviceIsolationService_ConcurrentOrDuplicateBeginSession_PreservesOriginalRecordAndRestoresExactInitialState()
     {
+        var initialState = new IsolationStateSnapshot(false, false, ["C:\\Other\\tool.exe"], [], DateTimeOffset.UtcNow);
         var adapter = new CountingFakeHidHideAdapter(
-            new IsolationStateSnapshot(false, false, [], [], DateTimeOffset.UtcNow),
+            initialState,
             [
                 new IsolationGamingDevice("Pad 1", "HID\\VID_045E&PID_028E&IG_00\\7&1", "USB\\VID_045E&PID_028E\\0001", true, true, "Gamepad")
             ]);
@@ -267,10 +301,98 @@ public sealed class Sprint43StabilizationTests
 
         var t1 = service.BeginSessionAsync([id], "C:\\PadForge\\PadForge.Desktop.exe", [RemappingCoordinator.ToVirtualDeviceId(id.PersistentKey)], CancellationToken.None);
         var t2 = service.BeginSessionAsync([id], "C:\\PadForge\\PadForge.Desktop.exe", [RemappingCoordinator.ToVirtualDeviceId(id.PersistentKey)], CancellationToken.None);
-
         var results = await Task.WhenAll(t1, t2);
-        Assert.All(results, r => Assert.True(r.Succeeded));
-        Assert.True(adapter.State.IsCloakingEnabled);
+
+        Assert.Single(results, r => r.Succeeded);
+        Assert.Single(results, r => !r.Succeeded);
+        var saved = await store.LoadAsync(CancellationToken.None);
+        Assert.NotNull(saved);
+        Assert.Equal(service.ActiveRecord!.SessionId, saved.SessionId);
+        Assert.Equal(initialState.IsCloakingEnabled, saved.OriginalState.IsCloakingEnabled);
+
+        var ended = await service.EndSessionAsync(CancellationToken.None);
+        Assert.True(ended.Succeeded);
+        Assert.False(adapter.State.IsCloakingEnabled);
+        Assert.Empty(adapter.State.HiddenDeviceInstancePaths);
+        Assert.Single(adapter.State.AllowedApplications);
+        Assert.Contains("C:\\Other\\tool.exe", adapter.State.AllowedApplications);
+        Assert.Null(await store.LoadAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task DeviceIsolationService_BeginSession_WhenPendingRecoveryExists_RejectsWithoutOverwriting()
+    {
+        var adapter = new CountingFakeHidHideAdapter(
+            new IsolationStateSnapshot(true, false, [], [], DateTimeOffset.UtcNow),
+            [new IsolationGamingDevice("Pad 1", "HID\\VID_045E&PID_028E&IG_00\\7&1", "USB\\VID_045E&PID_028E\\0001", true, true, "Gamepad")]);
+        var store = new InMemoryRecoveryStore();
+        var pending = new IsolationRecoveryRecord(
+            "orig-session-id",
+            DateTimeOffset.UtcNow,
+            999,
+            new IsolationStateSnapshot(false, false, [], [], DateTimeOffset.UtcNow),
+            ["C:\\PadForge\\PadForge.Desktop.exe"],
+            ["HID\\VID_045E&PID_028E&IG_00\\7&1"],
+            [],
+            true,
+            false);
+        await store.SaveAsync(pending, CancellationToken.None);
+
+        var service = new DeviceIsolationService(adapter, store, new IsolationRecoveryService(adapter, store));
+        var id = new DeviceIdentity("loc:USB(2)", DeviceIdentityKeyKind.LocationPath, DeviceOrigin.Physical, "USB\\VID_045E&PID_028E\\0001", "Mando 1", "cid-1");
+
+        var result = await service.BeginSessionAsync([id], "C:\\PadForge\\PadForge.Desktop.exe", [RemappingCoordinator.ToVirtualDeviceId(id.PersistentKey)], CancellationToken.None);
+        Assert.False(result.Succeeded);
+        Assert.True(result.RequiresRecovery);
+        Assert.Equal("orig-session-id", (await store.LoadAsync(CancellationToken.None))!.SessionId);
+    }
+
+    [Fact]
+    public void DistributionPaths_PublishedLayout_UsesLocalAppDataAndPreservesUserEdits()
+    {
+        var installDir = CreateTempDir();
+        var localAppData = CreateTempDir();
+        try
+        {
+            var seedDir = Path.Combine(installDir, "seed-profiles");
+            Directory.CreateDirectory(seedDir);
+            File.WriteAllText(Path.Combine(seedDir, "default.json"), "{\"name\":\"Seed\"}");
+            File.WriteAllText(Path.Combine(seedDir, "extra.json"), "{\"name\":\"Extra\"}");
+
+            var probePath = Path.Combine(installDir, "tools", "PadForge.IsolationProbe", "PadForge.IsolationProbe.exe");
+            Directory.CreateDirectory(Path.GetDirectoryName(probePath)!);
+            File.WriteAllText(probePath, "fake");
+
+            var mutable = DistributionPaths.ResolveMutableProfilesDirectory(installDir, localAppData);
+            Assert.StartsWith(localAppData, mutable, StringComparison.OrdinalIgnoreCase);
+            Assert.True(File.Exists(Path.Combine(mutable, "default.json")));
+
+            File.WriteAllText(Path.Combine(mutable, "default.json"), "{\"name\":\"UserCustom\"}");
+            _ = DistributionPaths.ResolveMutableProfilesDirectory(installDir, localAppData);
+            Assert.Contains("UserCustom", File.ReadAllText(Path.Combine(mutable, "default.json")));
+
+            Assert.Equal(probePath, DistributionPaths.ResolveIsolationProbePath(installDir));
+        }
+        finally
+        {
+            TryDeleteDir(installDir);
+            TryDeleteDir(localAppData);
+        }
+    }
+
+    [Fact]
+    public async Task SingleInstanceLease_ActivationTask_CompletesCleanlyOnCancelAndDispose()
+    {
+        var prefix = $"Local\\PADFORGE-ACT-{Guid.NewGuid():N}";
+        using var cts = new CancellationTokenSource();
+        var lease = SingleInstanceLease.TryAcquire(prefix);
+        Assert.True(lease.IsPrimaryInstance);
+
+        var task = lease.WaitForActivationAsync(() => { }, cts.Token);
+        cts.Cancel();
+        await task;
+        lease.Dispose();
+        Assert.True(lease.IsActivationTaskCompleted);
     }
 
     private static string CreateTempDir()
@@ -327,7 +449,8 @@ public sealed class Sprint43StabilizationTests
         IsolationStateSnapshot initialState,
         IReadOnlyList<IsolationGamingDevice> devices,
         bool throwOnGetState = false,
-        bool honorCancellation = false) : IHidHideAdapter
+        bool honorCancellation = false,
+        int throwOnNthGetState = 0) : IHidHideAdapter
     {
         private bool _cloak = initialState.IsCloakingEnabled;
         private readonly bool _inv = initialState.IsInverseCloakEnabled;
@@ -353,7 +476,7 @@ public sealed class Sprint43StabilizationTests
             }
 
             GetStateCalls++;
-            if (throwOnGetState)
+            if (throwOnGetState || (throwOnNthGetState > 0 && GetStateCalls == throwOnNthGetState))
             {
                 throw new InvalidOperationException("Simulated CLI read error");
             }
