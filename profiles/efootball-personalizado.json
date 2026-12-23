@@ -10,6 +10,14 @@
     {
       "source": "Y",
       "target": "X"
+    },
+    {
+      "source": "B",
+      "target": "A"
+    },
+    {
+      "source": "A",
+      "target": "B"
     }
   ],
   "triggerRules": []

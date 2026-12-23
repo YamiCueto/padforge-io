@@ -92,6 +92,10 @@ public sealed class DeviceIsolationService : IDeviceIsolation
                 return new IsolationSessionOutcome(false, false, "No hay mandos físicos seleccionados para aislar.", null);
             }
 
+            var ownedVirtualPnpIds = new HashSet<string>(
+                ownedVirtualIds.Where(v => !string.IsNullOrWhiteSpace(v) && !v.StartsWith("virtual:", StringComparison.OrdinalIgnoreCase)),
+                StringComparer.OrdinalIgnoreCase);
+
             var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var seenInstanceIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -107,8 +111,7 @@ public sealed class DeviceIsolationService : IDeviceIsolation
                     return new IsolationSessionOutcome(false, false, $"Bloqueado: identidad duplicada o ambigua detectada ('{id.InstanceId}').", null);
                 }
 
-                if (ownedVirtualIds.Any(v => v.Contains(id.PersistentKey, StringComparison.OrdinalIgnoreCase)
-                    || v.Contains(id.InstanceId, StringComparison.OrdinalIgnoreCase)))
+                if (ownedVirtualPnpIds.Contains(id.InstanceId))
                 {
                     return new IsolationSessionOutcome(false, false, $"Bloqueado: intento de ocultar un mando virtual propio ('{id.InstanceId}').", null);
                 }
@@ -125,7 +128,7 @@ public sealed class DeviceIsolationService : IDeviceIsolation
             }
 
             var gamingDevices = await _adapter.ListGamingDevicesAsync(cancellationToken).ConfigureAwait(false);
-            var resolution = ResolveTargetsPerIdentity(selectedPhysicalIdentities, gamingDevices, ownedVirtualIds);
+            var resolution = ResolveTargetsPerIdentity(selectedPhysicalIdentities, gamingDevices, ownedVirtualPnpIds);
             if (!resolution.Succeeded)
             {
                 return new IsolationSessionOutcome(false, false, resolution.ErrorMessage, originalState);
@@ -258,7 +261,7 @@ public sealed class DeviceIsolationService : IDeviceIsolation
     private static TargetResolutionResult ResolveTargetsPerIdentity(
         IReadOnlyList<DeviceIdentity> identities,
         IReadOnlyList<IsolationGamingDevice> gamingDevices,
-        IReadOnlyList<string> ownedVirtualIds)
+        IReadOnlySet<string> ownedVirtualPnpIds)
     {
         var claimedTargets = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var orderedPaths = new List<string>();
@@ -274,7 +277,7 @@ public sealed class DeviceIsolationService : IDeviceIsolation
                     continue;
                 }
 
-                if (IsForbiddenTarget(gd, ownedVirtualIds))
+                if (IsForbiddenTarget(gd, ownedVirtualPnpIds))
                 {
                     continue;
                 }
@@ -324,7 +327,7 @@ public sealed class DeviceIsolationService : IDeviceIsolation
         return TargetResolutionResult.Ok(orderedPaths);
     }
 
-    private static bool IsForbiddenTarget(IsolationGamingDevice device, IReadOnlyList<string> ownedVirtualIds)
+    private static bool IsForbiddenTarget(IsolationGamingDevice device, IReadOnlySet<string> ownedVirtualPnpIds)
     {
         var inst = device.DeviceInstancePath;
         var basePath = device.BaseContainerDeviceInstancePath;
@@ -348,9 +351,8 @@ public sealed class DeviceIsolationService : IDeviceIsolation
             return true;
         }
 
-        return ownedVirtualIds.Any(v =>
-            v.Contains(inst, StringComparison.OrdinalIgnoreCase)
-            || (!string.IsNullOrWhiteSpace(basePath) && v.Contains(basePath, StringComparison.OrdinalIgnoreCase)));
+        return ownedVirtualPnpIds.Contains(inst)
+            || (!string.IsNullOrWhiteSpace(basePath) && ownedVirtualPnpIds.Contains(basePath));
     }
 
     private static bool MatchesGamingDevice(IsolationGamingDevice gd, DeviceIdentity identity) =>

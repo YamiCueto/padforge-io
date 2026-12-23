@@ -80,7 +80,7 @@ public sealed class DeviceIsolationAndStateTests
         var virtualAttempt = await service.BeginSessionAsync([VirtualPad], @"C:\Apps\PadForge.Desktop.exe", [], CancellationToken.None);
         Assert.False(virtualAttempt.Succeeded);
 
-        var ownedAttempt = await service.BeginSessionAsync([PhysicalPad1], @"C:\Apps\PadForge.Desktop.exe", [$"virtual:{PhysicalPad1.PersistentKey}"], CancellationToken.None);
+        var ownedAttempt = await service.BeginSessionAsync([PhysicalPad1], @"C:\Apps\PadForge.Desktop.exe", [PhysicalPad1.InstanceId], CancellationToken.None);
         Assert.False(ownedAttempt.Succeeded);
 
         var inverseAttempt = await service.BeginSessionAsync([PhysicalPad1], @"C:\Apps\PadForge.Desktop.exe", [], CancellationToken.None);
