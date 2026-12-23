@@ -167,6 +167,14 @@ public sealed class HidHideCliAdapter : IHidHideAdapter
             psi.ArgumentList.Add(arg);
         }
 
+        var commandText = string.Join(' ', arguments);
+        _logger.Log(
+            StructuredLogLevel.Debug,
+            "HidHide",
+            "CliCommandStarted",
+            commandText,
+            detailsJson: JsonSerializer.Serialize(new { timeoutMs = (int)_commandTimeout.TotalMilliseconds }));
+
         var sw = Stopwatch.StartNew();
         using var process = Process.Start(psi)
             ?? throw new InvalidOperationException("No se pudo iniciar HidHideCLI.exe.");
@@ -188,9 +196,8 @@ public sealed class HidHideCliAdapter : IHidHideAdapter
             sw.Stop();
             TryKill(process);
             var reason = cancellationToken.IsCancellationRequested ? "Cancelado por el usuario." : $"Timeout tras {_commandTimeout.TotalSeconds:F1} s.";
-            var cmd = string.Join(' ', arguments);
-            AddLog(new IsolationOperationLogEntry(DateTimeOffset.UtcNow, cmd, -2, false, reason));
-            _logger.Log(StructuredLogLevel.Error, "HidHide", "CliCommandAborted", $"{cmd}: {reason}", sw.Elapsed.TotalMilliseconds, result: "Aborted");
+            AddLog(new IsolationOperationLogEntry(DateTimeOffset.UtcNow, commandText, -2, false, reason));
+            _logger.Log(StructuredLogLevel.Error, "HidHide", "CliCommandAborted", $"{commandText}: {reason}", sw.Elapsed.TotalMilliseconds, result: "Aborted");
             if (cancellationToken.IsCancellationRequested)
             {
                 throw;
@@ -203,7 +210,6 @@ public sealed class HidHideCliAdapter : IHidHideAdapter
         var stdout = await stdoutTask.ConfigureAwait(false);
         var stderr = await stderrTask.ConfigureAwait(false);
         var ok = process.ExitCode == 0;
-        var commandText = string.Join(' ', arguments);
         AddLog(new IsolationOperationLogEntry(
             DateTimeOffset.UtcNow,
             commandText,
@@ -213,7 +219,7 @@ public sealed class HidHideCliAdapter : IHidHideAdapter
         _logger.Log(
             ok ? StructuredLogLevel.Debug : StructuredLogLevel.Error,
             "HidHide",
-            "CliCommand",
+            "CliCommandCompleted",
             $"{commandText} (exit={process.ExitCode})",
             sw.Elapsed.TotalMilliseconds,
             result: ok ? "OK" : "Error",

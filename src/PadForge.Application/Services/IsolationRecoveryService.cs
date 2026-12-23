@@ -23,7 +23,28 @@ public sealed class IsolationRecoveryService
     public async Task<IsolationRecoveryRecord?> GetPendingRecordAsync(CancellationToken cancellationToken)
     {
         var record = await _store.LoadAsync(cancellationToken).ConfigureAwait(false);
-        return record is { IsCompleted: false } ? record : null;
+        if (record is { IsCompleted: false })
+        {
+            _logger.Log(
+                StructuredLogLevel.Warning,
+                "IsolationRecovery",
+                "RecoveryPending",
+                $"Registro de recuperación pendiente detectado: sesión '{record.SessionId}'.",
+                result: "Pending",
+                detailsJson: JsonSerializer.Serialize(new
+                {
+                    record.SessionId,
+                    record.CreatedUtc,
+                    record.ProcessId,
+                    record.ChangedCloakState,
+                    addedDeviceCount = record.AddedHiddenDevices.Count,
+                    addedAppCount = record.AddedApplications.Count,
+                    originalCloak = record.OriginalState.IsCloakingEnabled
+                }));
+            return record;
+        }
+
+        return null;
     }
 
     public async Task<IsolationSessionOutcome> RecoverPendingAsync(CancellationToken cancellationToken)
@@ -57,15 +78,18 @@ public sealed class IsolationRecoveryService
         try
         {
             var current = await _adapter.GetStateAsync(cancellationToken).ConfigureAwait(false);
-            var hadPreexistingForeignCloak = record.OriginalState.IsCloakingEnabled
-                && !record.ChangedCloakState
-                && record.AddedHiddenDevices.Count == 0;
+            var hasOwnedMutations = record.ChangedCloakState
+                || record.AddedHiddenDevices.Count > 0
+                || record.AddedApplications.Count > 0;
+            var hadPreexistingForeignCloak = record.OriginalState.IsCloakingEnabled && !hasOwnedMutations;
+            var mutatedAny = false;
 
             foreach (var device in record.AddedHiddenDevices)
             {
                 if (current.HiddenDeviceInstancePaths.Contains(device, StringComparer.OrdinalIgnoreCase)
                     && !record.OriginalState.HiddenDeviceInstancePaths.Contains(device, StringComparer.OrdinalIgnoreCase))
                 {
+                    mutatedAny = true;
                     try
                     {
                         await _adapter.UnhideDeviceAsync(device, cancellationToken).ConfigureAwait(false);
@@ -82,6 +106,7 @@ public sealed class IsolationRecoveryService
                 if (current.AllowedApplications.Contains(app, StringComparer.OrdinalIgnoreCase)
                     && !record.OriginalState.AllowedApplications.Contains(app, StringComparer.OrdinalIgnoreCase))
                 {
+                    mutatedAny = true;
                     try
                     {
                         await _adapter.UnregisterApplicationAsync(app, cancellationToken).ConfigureAwait(false);
@@ -93,8 +118,9 @@ public sealed class IsolationRecoveryService
                 }
             }
 
-            if (record.ChangedCloakState)
+            if (record.ChangedCloakState && current.IsCloakingEnabled != record.OriginalState.IsCloakingEnabled)
             {
+                mutatedAny = true;
                 try
                 {
                     await _adapter.SetCloakingEnabledAsync(record.OriginalState.IsCloakingEnabled, cancellationToken).ConfigureAwait(false);
@@ -105,7 +131,9 @@ public sealed class IsolationRecoveryService
                 }
             }
 
-            var verified = await _adapter.GetStateAsync(cancellationToken).ConfigureAwait(false);
+            var verified = mutatedAny
+                ? await _adapter.GetStateAsync(cancellationToken).ConfigureAwait(false)
+                : current;
 
             foreach (var device in record.AddedHiddenDevices)
             {

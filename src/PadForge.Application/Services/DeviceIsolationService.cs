@@ -40,6 +40,149 @@ public sealed class DeviceIsolationService : IDeviceIsolation
     public Task<IsolationSessionOutcome> RecoverPendingAsync(CancellationToken cancellationToken) =>
         _recoveryService.RecoverPendingAsync(cancellationToken);
 
+    public async Task<HidHideOrphanDiagnosis> DiagnoseOrphanStateAsync(
+        string? padForgeExecutablePath,
+        CancellationToken cancellationToken)
+    {
+        var install = _adapter.DetectInstallation();
+        var pending = await _recoveryStore.LoadAsync(cancellationToken).ConfigureAwait(false);
+        var hasPending = pending is { IsCompleted: false };
+
+        if (!install.IsInstalled)
+        {
+            return new HidHideOrphanDiagnosis(
+                false,
+                false,
+                false,
+                hasPending,
+                hasPending ? pending?.SessionId : null,
+                false,
+                [],
+                [],
+                [],
+                install.Reason);
+        }
+
+        var state = await _adapter.GetStateAsync(cancellationToken).ConfigureAwait(false);
+        var foreignApps = state.AllowedApplications
+            .Where(a => !a.EndsWith("HidHideCLI.exe", StringComparison.OrdinalIgnoreCase)
+                && (string.IsNullOrWhiteSpace(padForgeExecutablePath)
+                    || !string.Equals(a, padForgeExecutablePath, StringComparison.OrdinalIgnoreCase)))
+            .ToArray();
+
+        var isOrphan = state.IsCloakingEnabled && (_activeRecord is null);
+        var summary = (hasPending, isOrphan, state.IsCloakingEnabled) switch
+        {
+            (true, true, _) => $"Estado huérfano y recuperación pendiente (sesión '{pending!.SessionId}'): cloak ON con {SpanishText.FormatDevices(state.HiddenDeviceInstancePaths.Count)} ocultos y {foreignApps.Length} app(s) externa(s).",
+            (true, false, _) => $"Recuperación pendiente (sesión '{pending!.SessionId}'): cloak={(state.IsCloakingEnabled ? "ON" : "OFF")}.",
+            (false, true, _) => $"Estado huérfano en HidHide sin registro de recuperación: cloak ON con {SpanishText.FormatDevices(state.HiddenDeviceInstancePaths.Count)} ocultos y {foreignApps.Length} app(s) externa(s).",
+            (_, _, false) => $"HidHide limpio (cloak OFF, {SpanishText.FormatDevices(state.HiddenDeviceInstancePaths.Count)} ocultos en lista).",
+            _ => $"HidHide activo en sesión actual ({SpanishText.FormatDevices(state.HiddenDeviceInstancePaths.Count)} ocultos)."
+        };
+
+        _logger.Log(
+            isOrphan || hasPending ? StructuredLogLevel.Warning : StructuredLogLevel.Information,
+            "Isolation",
+            "OrphanDiagnosisCompleted",
+            summary,
+            result: isOrphan || hasPending ? "AttentionRequired" : "Clean",
+            detailsJson: JsonSerializer.Serialize(new
+            {
+                state.IsCloakingEnabled,
+                state.IsInverseCloakEnabled,
+                hasPending,
+                pendingSessionId = pending?.SessionId,
+                state.HiddenDeviceInstancePaths,
+                state.AllowedApplications,
+                foreignApps
+            }));
+
+        return new HidHideOrphanDiagnosis(
+            true,
+            state.IsCloakingEnabled,
+            state.IsInverseCloakEnabled,
+            hasPending,
+            hasPending ? pending?.SessionId : null,
+            isOrphan,
+            state.HiddenDeviceInstancePaths,
+            state.AllowedApplications,
+            foreignApps,
+            summary);
+    }
+
+    public async Task<IsolationSessionOutcome> ExplicitRestoreBaselineAsync(
+        IReadOnlyList<string> devicesToUnhide,
+        bool disableCloak,
+        CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var errors = new List<string>();
+            _logger.Log(
+                StructuredLogLevel.Warning,
+                "IsolationRecovery",
+                "ExplicitBaselineRestoreStarted",
+                $"Restauración explícita confirmada por usuario (disableCloak={disableCloak}, dispositivos={devicesToUnhide.Count}).",
+                detailsJson: JsonSerializer.Serialize(new { disableCloak, devicesToUnhide }));
+
+            if (disableCloak)
+            {
+                try
+                {
+                    await _adapter.SetCloakingEnabledAsync(false, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    errors.Add($"No se pudo desactivar el ocultamiento: {ex.Message}");
+                }
+            }
+
+            foreach (var path in devicesToUnhide.Where(p => !string.IsNullOrWhiteSpace(p)).Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    await _adapter.UnhideDeviceAsync(path, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    errors.Add($"No se pudo mostrar '{path}': {ex.Message}");
+                }
+            }
+
+            var verified = await _adapter.GetStateAsync(cancellationToken).ConfigureAwait(false);
+            if (disableCloak && verified.IsCloakingEnabled)
+            {
+                errors.Add("HidHide aún informa --cloak-on tras intentar desactivarlo.");
+            }
+
+            foreach (var path in devicesToUnhide.Where(p => !string.IsNullOrWhiteSpace(p)))
+            {
+                if (verified.HiddenDeviceInstancePaths.Contains(path, StringComparer.OrdinalIgnoreCase))
+                {
+                    errors.Add($"Dispositivo aún oculto: {path}");
+                }
+            }
+
+            if (errors.Count == 0)
+            {
+                await _recoveryStore.DeleteAsync(cancellationToken).ConfigureAwait(false);
+                _activeRecord = null;
+                var msg = "Estado base de HidHide restaurado y verificado explícitamente (aplicaciones autorizadas preservadas).";
+                _logger.Log(StructuredLogLevel.Information, "IsolationRecovery", "ExplicitBaselineRestoreCompleted", msg, result: "Restored");
+                return new IsolationSessionOutcome(true, false, msg, verified);
+            }
+
+            var errMsg = string.Join(" ", errors);
+            _logger.Log(StructuredLogLevel.Error, "IsolationRecovery", "ExplicitBaselineRestoreIncomplete", errMsg, result: "RecoveryRequired");
+            return new IsolationSessionOutcome(false, true, errMsg, verified);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     public async Task<bool> IsIsolatedAsync(DeviceIdentity identity, CancellationToken cancellationToken)
     {
         if (!identity.IsEligibleForCapture)

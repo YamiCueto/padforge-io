@@ -32,5 +32,8 @@ public interface IStructuredLogger
 
     Task<string> ExportDiagnosticBundleAsync(string destinationPath, CancellationToken cancellationToken = default);
 
+    Task<string> ExportDiagnosticBundleAsync(string destinationPath, DiagnosticExportContext? context, CancellationToken cancellationToken = default) =>
+        ExportDiagnosticBundleAsync(destinationPath, cancellationToken);
+
     Task<int> ClearHistoricalLogsAsync(CancellationToken cancellationToken = default);
 }

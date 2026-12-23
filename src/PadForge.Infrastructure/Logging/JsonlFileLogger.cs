@@ -1,7 +1,10 @@
 using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using System.Threading.Channels;
 using PadForge.Application.Contracts;
 using PadForge.Application.Models;
@@ -146,7 +149,13 @@ public sealed class JsonlFileLogger : IStructuredLogger, IDisposable
         }
     }
 
-    public async Task<string> ExportDiagnosticBundleAsync(string destinationPath, CancellationToken cancellationToken = default)
+    public Task<string> ExportDiagnosticBundleAsync(string destinationPath, CancellationToken cancellationToken = default) =>
+        ExportDiagnosticBundleAsync(destinationPath, null, cancellationToken);
+
+    public async Task<string> ExportDiagnosticBundleAsync(
+        string destinationPath,
+        DiagnosticExportContext? context,
+        CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(destinationPath);
         await FlushAsync(cancellationToken).ConfigureAwait(false);
@@ -162,6 +171,7 @@ public sealed class JsonlFileLogger : IStructuredLogger, IDisposable
             File.Delete(destinationPath);
         }
 
+        var anonymize = context?.AnonymizeIdentities == true;
         var tempCopyDir = Path.Combine(Path.GetTempPath(), $"padforge-diag-{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempCopyDir);
         try
@@ -175,8 +185,10 @@ public sealed class JsonlFileLogger : IStructuredLogger, IDisposable
             {
                 var dest = Path.Combine(tempCopyDir, Path.GetFileName(file));
                 using var src = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                using var dst = File.Create(dest);
-                src.CopyTo(dst);
+                using var reader = new StreamReader(src, Encoding.UTF8);
+                var raw = await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
+                var content = anonymize ? AnonymizeJsonlContent(raw) : raw;
+                await File.WriteAllTextAsync(dest, content, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
             }
 
             var meta = new
@@ -186,9 +198,20 @@ public sealed class JsonlFileLogger : IStructuredLogger, IDisposable
                 writtenCount = WrittenCount,
                 droppedCount = DroppedCount,
                 minimumLevel = MinimumLevel.ToString(),
-                remapTraceEnabled = IsRemapTraceEnabled
+                remapTraceEnabled = IsRemapTraceEnabled,
+                anonymizedIdentities = anonymize,
+                appVersion = context?.AppVersion ?? typeof(JsonlFileLogger).Assembly.GetName().Version?.ToString() ?? "unknown",
+                dotNetVersion = context?.DotNetVersion ?? Environment.Version.ToString(),
+                osVersion = context?.OsVersion ?? Environment.OSVersion.VersionString,
+                operationalMode = context?.OperationalMode ?? "Unknown",
+                hidHideSummary = context?.HidHideSummary ?? "N/A",
+                activeProfiles = context?.ActiveProfiles ?? [],
+                engineMetricsSummary = context?.EngineMetricsSummary ?? "N/A"
             };
-            await File.WriteAllTextAsync(Path.Combine(tempCopyDir, "summary.json"), JsonSerializer.Serialize(meta, new JsonSerializerOptions { WriteIndented = true }), cancellationToken).ConfigureAwait(false);
+            await File.WriteAllTextAsync(
+                Path.Combine(tempCopyDir, "summary.json"),
+                JsonSerializer.Serialize(meta, new JsonSerializerOptions { WriteIndented = true, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping }),
+                cancellationToken).ConfigureAwait(false);
 
             ZipFile.CreateFromDirectory(tempCopyDir, destinationPath);
             return destinationPath;
@@ -200,6 +223,36 @@ public sealed class JsonlFileLogger : IStructuredLogger, IDisposable
                 Directory.Delete(tempCopyDir, recursive: true);
             }
         }
+    }
+
+    private static string AnonymizeJsonlContent(string raw)
+    {
+        var lines = raw.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+        var sb = new StringBuilder(raw.Length);
+        var idPattern = new Regex(@"(?:virtual:)?(?:loc:[^""\\,}\s]+|serial:[^""\\,}\s]+|(?:USB|HID|ROOT|VHF)\\\\?[^""\s,}\]]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        foreach (var line in lines)
+        {
+            try
+            {
+                var scrubbed = idPattern.Replace(line, m => HashToken(m.Value));
+                sb.AppendLine(scrubbed);
+            }
+            catch
+            {
+                sb.AppendLine(line);
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    private static string HashToken(string value)
+    {
+        var isVirtual = value.StartsWith("virtual:", StringComparison.OrdinalIgnoreCase);
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(value.ToUpperInvariant()));
+        var hex = Convert.ToHexString(bytes)[..10].ToLowerInvariant();
+        return isVirtual ? $"virtual:anon-{hex}" : $"anon-{hex}";
     }
 
     public Task<int> ClearHistoricalLogsAsync(CancellationToken cancellationToken = default)

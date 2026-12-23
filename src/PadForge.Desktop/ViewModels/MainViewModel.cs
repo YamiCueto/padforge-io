@@ -24,6 +24,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private readonly IStructuredLogger _logger;
     private readonly VirtualLabService _virtualLab;
     private string _logStatusMessage = "Registro JSONL activo (traza de pulsaciones desactivada por defecto).";
+    private bool _anonymizeDiagnosticExport = true;
+    private bool _hasOrphanHidHideState;
+    private HidHideOrphanDiagnosis? _lastOrphanDiagnosis;
     private readonly JsonProfileStore _profileStore;
     private readonly IDevicePreferencesStore _preferencesStore;
     private readonly DispatcherTimer _timer;
@@ -226,6 +229,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         OpenLogsFolderCommand = new RelayCommand(OpenLogsFolder);
         ExportDiagnosticsCommand = new RelayCommand(() => _ = ExportDiagnosticsAsync());
         ClearHistoricalLogsCommand = new RelayCommand(() => _ = ClearHistoricalLogsAsync());
+        DiagnoseOrphanStateCommand = new RelayCommand(() => _ = DiagnoseOrphanStateAsync());
+        RestoreOrphanBaselineCommand = new RelayCommand(() => _ = RestoreOrphanBaselineAsync());
 
         UndoCommand = new RelayCommand(UndoEdit, () => CanUndo);
         RedoCommand = new RelayCommand(RedoEdit, () => CanRedo);
@@ -339,6 +344,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public RelayCommand ExportDiagnosticsCommand { get; }
 
     public RelayCommand ClearHistoricalLogsCommand { get; }
+
+    public RelayCommand DiagnoseOrphanStateCommand { get; }
+
+    public RelayCommand RestoreOrphanBaselineCommand { get; }
 
     public event Action<string>? GlobalHotkeyRegistrationRequested;
 
@@ -883,6 +892,18 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         private set => SetProperty(ref _logStatusMessage, value);
     }
 
+    public bool AnonymizeDiagnosticExport
+    {
+        get => _anonymizeDiagnosticExport;
+        set => SetProperty(ref _anonymizeDiagnosticExport, value);
+    }
+
+    public bool HasOrphanHidHideState
+    {
+        get => _hasOrphanHidHideState;
+        private set => SetProperty(ref _hasOrphanHidHideState, value);
+    }
+
     public bool UseHidHideIsolation
     {
         get => _useHidHideIsolation;
@@ -1053,11 +1074,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         RealRouteProfile2 ??= SelectedProfile;
 
         RefreshHidHideStatus();
-        var pending = await _session.GetPendingIsolationRecoveryAsync();
-        HasPendingRecovery = pending is not null;
-        IsolationRecoveryStatus = pending is null
-            ? "Sin sesiones de aislamiento interrumpidas."
-            : $"Sesión interrumpida detectada ({pending.SessionId}). Usa Recuperar aislamiento antes de activar Modo Juego.";
+        await DiagnoseOrphanStateAsync();
 
         await _session.StartPreviewEngineAsync();
         NotifyOperationalStatusChanged();
@@ -1969,14 +1986,79 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
         try
         {
-            var path = await _logger.ExportDiagnosticBundleAsync(dialog.FileName, CancellationToken.None);
-            LogStatusMessage = $"Diagnóstico exportado: {path}";
+            var context = new DiagnosticExportContext(
+                typeof(MainViewModel).Assembly.GetName().Version?.ToString() ?? "0.4.3",
+                Environment.Version.ToString(),
+                Environment.OSVersion.VersionString,
+                CurrentOperationalMode.ToString(),
+                HidHideStatusText,
+                Profiles.Select(p => p.ProfileId).ToArray(),
+                EngineMetricsSummary,
+                AnonymizeDiagnosticExport);
+            var path = await _logger.ExportDiagnosticBundleAsync(dialog.FileName, context, CancellationToken.None);
+            LogStatusMessage = AnonymizeDiagnosticExport
+                ? $"Diagnóstico anonimizado exportado: {path}"
+                : $"Diagnóstico exportado: {path}";
             StatusMessage = LogStatusMessage;
         }
         catch (Exception ex)
         {
             LogStatusMessage = $"Error exportando diagnóstico: {ex.Message}";
         }
+    }
+
+    private async Task DiagnoseOrphanStateAsync()
+    {
+        try
+        {
+            var diagnosis = await _session.Isolation.DiagnoseOrphanStateAsync(Environment.ProcessPath, CancellationToken.None);
+            _lastOrphanDiagnosis = diagnosis;
+            HasPendingRecovery = diagnosis.HasPendingRecoveryRecord;
+            HasOrphanHidHideState = diagnosis.HasPreexistingOrOrphanCloak;
+            IsolationRecoveryStatus = diagnosis.Summary;
+        }
+        catch (Exception ex)
+        {
+            IsolationRecoveryStatus = $"Error diagnosticando estado de HidHide: {ex.Message}";
+        }
+    }
+
+    private async Task RestoreOrphanBaselineAsync()
+    {
+        var diagnosis = _lastOrphanDiagnosis ?? await _session.Isolation.DiagnoseOrphanStateAsync(Environment.ProcessPath, CancellationToken.None);
+        if (!diagnosis.IsCloakingEnabled && diagnosis.HiddenDeviceInstancePaths.Count == 0 && !diagnosis.HasPendingRecoveryRecord)
+        {
+            IsolationRecoveryStatus = "HidHide ya está en estado base limpio.";
+            HasOrphanHidHideState = false;
+            return;
+        }
+
+        var devicesText = diagnosis.HiddenDeviceInstancePaths.Count == 0
+            ? "(ninguno)"
+            : string.Join("\n• ", diagnosis.HiddenDeviceInstancePaths);
+        var foreignText = diagnosis.ForeignApplications.Count == 0
+            ? "Ninguna."
+            : string.Join(", ", diagnosis.ForeignApplications);
+        var confirm = MessageBox.Show(
+            $"Se desactivará el ocultamiento (--cloak-off) y se mostrarán estos dispositivos:\n• {devicesText}\n\nAplicaciones externas detectadas (se preservarán sin cambios):\n{foreignText}\n\n¿Confirmas restaurar el estado base de HidHide?",
+            "Confirmar restauración de HidHide",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning);
+
+        if (confirm != MessageBoxResult.Yes)
+        {
+            return;
+        }
+
+        var outcome = await _session.Isolation.ExplicitRestoreBaselineAsync(
+            diagnosis.HiddenDeviceInstancePaths,
+            disableCloak: diagnosis.IsCloakingEnabled,
+            CancellationToken.None);
+        IsolationRecoveryStatus = outcome.Message;
+        StatusMessage = outcome.Message;
+        HasPendingRecovery = outcome.RequiresRecovery;
+        HasOrphanHidHideState = !outcome.Succeeded;
+        RefreshHidHideStatus();
     }
 
     private async Task ClearHistoricalLogsAsync()

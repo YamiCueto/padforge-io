@@ -1,5 +1,7 @@
 using System.IO;
 using System.Windows;
+using System.Windows.Threading;
+using PadForge.Application.Models;
 using PadForge.Application.Services;
 using PadForge.Desktop.ViewModels;
 using PadForge.Infrastructure.Identity;
@@ -12,18 +14,42 @@ namespace PadForge.Desktop;
 
 public partial class App : System.Windows.Application
 {
+    private SingleInstanceLease? _singleInstance;
+    private CancellationTokenSource? _activationCts;
     private MainViewModel? _mainViewModel;
     private JsonlFileLogger? _logger;
+    private MainWindow? _mainWindow;
+    private int _shutdownStarted;
+    private bool _isWindowsSessionEnding;
+
+    public bool IsWindowsSessionEnding => _isWindowsSessionEnding;
 
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
 
+        _singleInstance = SingleInstanceLease.TryAcquire();
+        if (!_singleInstance.IsPrimaryInstance)
+        {
+            SingleInstanceLease.SignalExistingInstance();
+            MessageBox.Show(
+                "PADFORGE ya está en ejecución. No se permiten múltiples instancias para evitar sesiones de aislamiento concurrentes.",
+                "Instancia existente",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
+            Shutdown(0);
+            return;
+        }
+
+        SessionEnding += OnSessionEnding;
+        DispatcherUnhandledException += OnDispatcherUnhandledException;
+        TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
+
         var profilesDir = ResolveProfilesDirectory();
         var preferencesPath = Path.Combine(profilesDir, "state", "device-preferences.json");
 
         _logger = new JsonlFileLogger();
-        _logger.Log(PadForge.Application.Models.StructuredLogLevel.Information, "App", "Startup", "PADFORGE iniciado en modo seguro (enrutamiento y HidHide desactivados).");
+        _logger.Log(StructuredLogLevel.Information, "App", "Startup", "PADFORGE iniciado en modo seguro (enrutamiento y HidHide desactivados).");
 
         var simulatedSource = new SimulatedInputCaptureSource();
         var identityResolver = new PnPDeviceIdentityResolver();
@@ -56,20 +82,102 @@ public partial class App : System.Windows.Application
             isolationService,
             _logger);
 
-        var mainWindow = new MainWindow
+        _mainWindow = new MainWindow
         {
             DataContext = _mainViewModel
         };
-        MainWindow = mainWindow;
-        mainWindow.Show();
+        MainWindow = _mainWindow;
+        _mainWindow.Show();
+
+        _activationCts = new CancellationTokenSource();
+        _ = _singleInstance.WaitForActivationAsync(() =>
+        {
+            Dispatcher.BeginInvoke(() => _mainWindow?.RestoreFromTray());
+        }, _activationCts.Token);
+    }
+
+    public void PerformOrderlyShutdown(string reason)
+    {
+        if (Interlocked.Exchange(ref _shutdownStarted, 1) != 0)
+        {
+            return;
+        }
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        _logger?.Log(StructuredLogLevel.Information, "App", "ShutdownRequested", $"Cierre solicitado ({reason}).", result: reason);
+
+        try
+        {
+            _activationCts?.Cancel();
+            _mainViewModel?.Dispose();
+            sw.Stop();
+            _logger?.Log(StructuredLogLevel.Information, "App", "ShutdownCompleted", $"Cierre completado ({reason}).", sw.Elapsed.TotalMilliseconds, result: "OK");
+        }
+        catch (Exception ex)
+        {
+            sw.Stop();
+            _logger?.Log(StructuredLogLevel.Error, "App", "ShutdownCompleted", $"Error durante cierre ({reason}): {ex.Message}", sw.Elapsed.TotalMilliseconds, result: "Error");
+        }
+        finally
+        {
+            FlushAndDisposeLogger();
+            _activationCts?.Dispose();
+            _activationCts = null;
+            _singleInstance?.Dispose();
+            _singleInstance = null;
+        }
+    }
+
+    private void OnSessionEnding(object sender, SessionEndingCancelEventArgs e)
+    {
+        _isWindowsSessionEnding = true;
+        PerformOrderlyShutdown($"WindowsSessionEnding:{e.ReasonSessionEnding}");
+    }
+
+    private void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
+    {
+        _logger?.Log(StructuredLogLevel.Critical, "App", "UnhandledDispatcherException", e.Exception.Message, result: "Faulted");
+        FlushLoggerBounded();
+    }
+
+    private void OnUnobservedTaskException(object? sender, UnobservedTaskExceptionEventArgs e)
+    {
+        _logger?.Log(StructuredLogLevel.Error, "App", "UnobservedTaskException", e.Exception.Message, result: "Observed");
     }
 
     protected override void OnExit(ExitEventArgs e)
     {
-        _mainViewModel?.Dispose();
-        _logger?.Log(PadForge.Application.Models.StructuredLogLevel.Information, "App", "Shutdown", "PADFORGE finalizado.");
-        _logger?.Dispose();
+        PerformOrderlyShutdown(_mainWindow?.ExitReason ?? "ApplicationExit");
         base.OnExit(e);
+    }
+
+    private void FlushLoggerBounded()
+    {
+        if (_logger is null)
+        {
+            return;
+        }
+
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            _logger.FlushAsync(cts.Token).GetAwaiter().GetResult();
+        }
+        catch
+        {
+        }
+    }
+
+    private void FlushAndDisposeLogger()
+    {
+        if (_logger is null)
+        {
+            return;
+        }
+
+        FlushLoggerBounded();
+        _logger.Dispose();
+        _logger = null;
     }
 
     private static string ResolveProfilesDirectory()

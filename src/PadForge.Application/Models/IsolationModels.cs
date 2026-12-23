@@ -49,3 +49,15 @@ public sealed record IsolationSessionOutcome(
     bool RequiresRecovery,
     string Message,
     IsolationStateSnapshot? VerifiedState);
+
+public sealed record HidHideOrphanDiagnosis(
+    bool IsHidHideInstalled,
+    bool IsCloakingEnabled,
+    bool IsInverseCloakEnabled,
+    bool HasPendingRecoveryRecord,
+    string? PendingRecoverySessionId,
+    bool HasPreexistingOrOrphanCloak,
+    IReadOnlyList<string> HiddenDeviceInstancePaths,
+    IReadOnlyList<string> AllowedApplications,
+    IReadOnlyList<string> ForeignApplications,
+    string Summary);

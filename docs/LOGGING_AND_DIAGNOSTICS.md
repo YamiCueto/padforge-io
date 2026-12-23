@@ -114,6 +114,15 @@ Prueba automatizada `PipelineLatency_LoggingOffVsOn_RemainsSubMillisecondAverage
 
 - **Activar depuración de remapeo**: habilita/deshabilita traza `Trace` temporal.
 - **Permitir sesión de diagnóstico supervisada (experimental)**: habilita el modo supervisado cuando solo queda enumeración RawInput pendiente.
+- **Anonimizar identidades al exportar diagnóstico**: sustituye `physicalIdentity`, `virtualIdentity` y rutas PnP/USB/HID por hashes deterministas (`anon-xxxxxxxxxx`, `virtual:anon-xxxxxxxxxx`) al generar el `.zip`.
+- **Diagnosticar estado huérfano**: consulta en solo lectura el estado de HidHide y `isolation-recovery.json` (`RecoveryPending`).
+- **Restaurar estado base (confirmar)**: desactiva `--cloak-off` y muestra los dispositivos ocultos únicamente tras confirmación explícita del usuario, preservando aplicaciones externas autorizadas.
 - **Abrir carpeta de logs**: abre `%LOCALAPPDATA%\PADFORGE-IO\logs\` en el Explorador.
-- **Exportar diagnóstico**: genera un `.zip` con todos los `.jsonl` y un `summary.json`.
+- **Exportar diagnóstico**: genera un `.zip` con los `.jsonl` y un `summary.json` enriquecido (versión, .NET, SO, modo operacional, métricas, perfiles y estado de HidHide).
 - **Limpiar registros históricos**: elimina archivos `.jsonl` antiguos conservando intacto el archivo de la sesión actual.
+
+### Eventos adicionales de ciclo de vida (Sprint 4.3)
+
+- `HidHide/CliCommandStarted` y `HidHide/CliCommandCompleted` (evidencia exacta incluso ante corte durante apagado).
+- `IsolationRecovery/RecoveryPending` (registro pendiente detectado al iniciar).
+- `App/ShutdownRequested` y `App/ShutdownCompleted` (cierre normal, desde bandeja o `WindowsSessionEnding`).

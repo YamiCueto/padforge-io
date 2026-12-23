@@ -61,7 +61,8 @@
           </TextBlock>
           <TextBlock Text="{Binding LogsDirectoryPath}" FontFamily="{StaticResource MonoFont}" FontSize="10.5" Foreground="{StaticResource TextMutedBrush}" TextWrapping="Wrap" Margin="0,0,0,10" />
           <CheckBox Content="Activar depuración de remapeo (traza temporal desde GameInput hasta ViGEmBus)" IsChecked="{Binding IsRemapTraceEnabled, Mode=TwoWay}" Foreground="{StaticResource TextPrimaryBrush}" FontSize="12" Margin="0,0,0,6" />
-          <CheckBox Content="Permitir sesión de diagnóstico supervisada (experimental) si solo queda RawInput enumerado" IsChecked="{Binding AllowSupervisedDiagnosticSession, Mode=TwoWay}" Foreground="#FCD34D" FontSize="12" Margin="0,0,0,10" />
+          <CheckBox Content="Permitir sesión de diagnóstico supervisada (experimental) si solo queda RawInput enumerado" IsChecked="{Binding AllowSupervisedDiagnosticSession, Mode=TwoWay}" Foreground="#FCD34D" FontSize="12" Margin="0,0,0,6" />
+          <CheckBox Content="Anonimizar identidades físicas y virtuales al exportar diagnóstico" IsChecked="{Binding AnonymizeDiagnosticExport, Mode=TwoWay}" Foreground="{StaticResource TextSecondaryBrush}" FontSize="12" Margin="0,0,0,10" />
           <WrapPanel>
             <Button Style="{StaticResource SecondaryButtonStyle}" Content="Abrir carpeta de logs" Margin="0,0,8,6" Command="{Binding OpenLogsFolderCommand}" />
             <Button Style="{StaticResource SecondaryButtonStyle}" Content="Exportar diagnóstico" Margin="0,0,8,6" Command="{Binding ExportDiagnosticsCommand}" />
@@ -82,7 +83,11 @@
           </Grid>
           <TextBlock Text="{Binding HidHideStatusText}" FontFamily="{StaticResource MonoFont}" FontSize="11.5" Foreground="{StaticResource TextPrimaryBrush}" TextWrapping="Wrap" />
           <TextBlock Text="{Binding IsolationRecoveryStatus}" FontFamily="{StaticResource MonoFont}" FontSize="11" Foreground="#FCD34D" TextWrapping="Wrap" Margin="0,4,0,6" />
-          <Button Style="{StaticResource DangerButtonStyle}" Content="Recuperar sesión interrumpida" HorizontalAlignment="Left" Visibility="{Binding HasPendingRecovery, Converter={StaticResource BoolToVis}}" Command="{Binding RecoverIsolationCommand}" Margin="0,0,0,8" />
+          <WrapPanel Margin="0,0,0,8">
+            <Button Style="{StaticResource SecondaryButtonStyle}" Content="Diagnosticar estado huérfano" Margin="0,0,8,4" Command="{Binding DiagnoseOrphanStateCommand}" />
+            <Button Style="{StaticResource DangerButtonStyle}" Content="Recuperar sesión interrumpida" Margin="0,0,8,4" Visibility="{Binding HasPendingRecovery, Converter={StaticResource BoolToVis}}" Command="{Binding RecoverIsolationCommand}" />
+            <Button Style="{StaticResource DangerButtonStyle}" Content="Restaurar estado base (confirmar)" Margin="0,0,8,4" Visibility="{Binding HasOrphanHidHideState, Converter={StaticResource BoolToVis}}" Command="{Binding RestoreOrphanBaselineCommand}" />
+          </WrapPanel>
           <Grid Margin="0,4,0,0">
             <Grid.ColumnDefinitions>
               <ColumnDefinition Width="220" />

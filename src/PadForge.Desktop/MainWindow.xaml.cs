@@ -11,6 +11,9 @@ public partial class MainWindow : Window
     private readonly GlobalHotkeyService _globalHotkey = new();
     private TrayIconService? _trayIcon;
     private bool _explicitExit;
+    private string _exitReason = "UserExit";
+
+    public string ExitReason => _exitReason;
 
     public MainWindow()
     {
@@ -41,6 +44,7 @@ public partial class MainWindow : Window
                 exitAndRestore: () => Dispatcher.Invoke(() =>
                 {
                     _explicitExit = true;
+                    _exitReason = "TrayExit";
                     Close();
                 }));
             SyncTrayStatus();
@@ -86,7 +90,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private void RestoreFromTray()
+    public void RestoreFromTray()
     {
         if (_trayIcon is not null)
         {
@@ -114,7 +118,8 @@ public partial class MainWindow : Window
 
     private void OnWindowClosing(object? sender, CancelEventArgs e)
     {
-        if (!_explicitExit && DataContext is MainViewModel vm && vm.HasUnsavedEditorChanges)
+        var isSessionEnding = System.Windows.Application.Current is App { IsWindowsSessionEnding: true };
+        if (!_explicitExit && !isSessionEnding && DataContext is MainViewModel vm && vm.HasUnsavedEditorChanges)
         {
             var result = MessageBox.Show(
                 "Tienes cambios sin guardar en el Editor de mapeo. ¿Salir y descartarlos?",
