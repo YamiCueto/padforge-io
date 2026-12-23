@@ -41,9 +41,12 @@ public sealed class ProfileItemViewModel : ObservableObject
     public override string ToString() => Name;
 
     public string Note =>
-        _profile.ProfileId == DefaultProfilesFactory.EFootballExampleProfileId
-            ? "Perfil de ejemplo editable (X ↔ Y) — compatibilidad con eFootball pendiente de validación manual."
-            : "Perfil local editable.";
+        _profile.ProfileId switch
+        {
+            DefaultProfilesFactory.DataFrogS80EFootballProfileId => "Perfil Data Frog S80 (X ↔ Y, A ↔ B) — validación manual en eFootball.",
+            DefaultProfilesFactory.EFootballExampleProfileId => "Perfil de ejemplo editable (X ↔ Y) — compatibilidad con eFootball pendiente de validación manual.",
+            _ => "Perfil local editable."
+        };
 
     public ProfileValidationResult Validation => ProfileValidator.Validate(_profile);
 

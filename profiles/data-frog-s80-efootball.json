@@ -1,0 +1,24 @@
+{
+  "profileId": "data-frog-s80-efootball",
+  "name": "Data Frog S80 - eFootball",
+  "targetDeviceKey": "",
+  "buttonRules": [
+    {
+      "source": "X",
+      "target": "Y"
+    },
+    {
+      "source": "Y",
+      "target": "X"
+    },
+    {
+      "source": "A",
+      "target": "B"
+    },
+    {
+      "source": "B",
+      "target": "A"
+    }
+  ],
+  "triggerRules": []
+}

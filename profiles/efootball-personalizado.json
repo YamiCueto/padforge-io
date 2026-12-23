@@ -2,23 +2,6 @@
   "profileId": "efootball-personalizado",
   "name": "eFootball personalizado",
   "targetDeviceKey": "",
-  "buttonRules": [
-    {
-      "source": "X",
-      "target": "Y"
-    },
-    {
-      "source": "Y",
-      "target": "X"
-    },
-    {
-      "source": "B",
-      "target": "A"
-    },
-    {
-      "source": "A",
-      "target": "B"
-    }
-  ],
+  "buttonRules": [],
   "triggerRules": []
 }

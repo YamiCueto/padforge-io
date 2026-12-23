@@ -2,13 +2,13 @@
   {
     "persistentKey": "loc:PCIROOT(80)#PCI(1400)#USBROOT(0)#USB(2)",
     "customName": "Mando 1",
-    "visualLayout": "DualShock4",
-    "assignedProfileId": "efootball-personalizado"
+    "visualLayout": "SwitchPro",
+    "assignedProfileId": "data-frog-s80-efootball"
   },
   {
     "persistentKey": "loc:PCIROOT(80)#PCI(1400)#USBROOT(0)#USB(7)",
     "customName": "Mando 2",
-    "visualLayout": "DualShock4",
-    "assignedProfileId": "predeterminado"
+    "visualLayout": "SwitchPro",
+    "assignedProfileId": "data-frog-s80-efootball"
   }
 ]

@@ -8,6 +8,7 @@ public static class DefaultProfilesFactory
     public const string XboxStandardProfileId = "xbox-estandar";
     public const string PlayStationClassicProfileId = "playstation-clasico";
     public const string EFootballExampleProfileId = "efootball-personalizado";
+    public const string DataFrogS80EFootballProfileId = "data-frog-s80-efootball";
 
     public static IReadOnlyList<MappingProfile> CreateSeedProfiles() =>
     [
@@ -21,6 +22,17 @@ public static class DefaultProfilesFactory
             [
                 new ButtonMappingRule(GamepadButtons.X, GamepadButtons.Y),
                 new ButtonMappingRule(GamepadButtons.Y, GamepadButtons.X)
+            ],
+            []),
+        new MappingProfile(
+            DataFrogS80EFootballProfileId,
+            "Data Frog S80 - eFootball",
+            string.Empty,
+            [
+                new ButtonMappingRule(GamepadButtons.X, GamepadButtons.Y),
+                new ButtonMappingRule(GamepadButtons.Y, GamepadButtons.X),
+                new ButtonMappingRule(GamepadButtons.A, GamepadButtons.B),
+                new ButtonMappingRule(GamepadButtons.B, GamepadButtons.A)
             ],
             [])
     ];

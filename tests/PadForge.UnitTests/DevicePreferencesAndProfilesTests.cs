@@ -22,7 +22,7 @@ public sealed class DevicePreferencesAndProfilesTests
             }
 
             var list = await store.ListAsync(CancellationToken.None);
-            Assert.Equal(4, list.Count);
+            Assert.Equal(5, list.Count);
 
             var efootball = await store.LoadAsync(DefaultProfilesFactory.EFootballExampleProfileId, CancellationToken.None);
             Assert.NotNull(efootball);
@@ -34,7 +34,7 @@ public sealed class DevicePreferencesAndProfilesTests
 
             await store.DeleteAsync(DefaultProfilesFactory.XboxStandardProfileId, CancellationToken.None);
             var afterDelete = await store.ListAsync(CancellationToken.None);
-            Assert.Equal(3, afterDelete.Count);
+            Assert.Equal(4, afterDelete.Count);
         }
         finally
         {
