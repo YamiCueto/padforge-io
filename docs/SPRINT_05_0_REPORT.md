@@ -17,7 +17,7 @@
 | **Fase 1** | Exclusión de rutas privadas, `device-preferences.json` y `simulated-default.json` | **PASS** | Escaneo automático limpio (`NO_PRIVATE_PATHS_OR_IDS_IN_SEEDS_OR_DOCS`); 5 perfiles de fábrica limpios copiados a `%LOCALAPPDATA%\PADFORGE-IO\profiles\` |
 | **Fase 1** | Paquete portable `.zip`, `SHA256SUMS.txt` y `release-manifest.json` | **PASS** | `PADFORGE-Portable-1.0.0-beta.1-x64.zip` (`123,951,500` bytes), SHA-256 `547f72da2a45216543f48ac5bbb051f15e6e6707b897975423c2600dcb6548bf` |
 | **Fase 2** | Script `.iss` mantenible en español con `AppId` estable, detección de ViGEmBus/GameInput/HidHide, bloqueo por proceso activo / recuperación pendiente / `--cloak-on` | **PASS** (script listo) | [PadForge.iss](file:///c:/Users/YAMI/projects/padforge-io/installer/PadForge.iss) |
-| **Fase 2** | Compilación de `PADFORGE-Setup-1.0.0-beta.1-x64.exe` | **INCONCLUSIVE** | **Inno Setup 6 (`ISCC.exe`) no está instalado** en este equipo (disponible vía `winget install JRSoftware.InnoSetup`, `6.7.3`). Se solicita aprobación explícita antes de instalar la herramienta. |
+| **Fase 2** | Compilación de `PADFORGE-Setup-1.0.0-beta.1-x64.exe` (protecciones fail-closed en `InitializeSetup` e `InitializeUninstall`) | **PASS** | `PADFORGE-Setup-1.0.0-beta.1-x64.exe` (`93,222,495` bytes / `88.90 MB`), compilado con Inno Setup `6.7.3` (`32.843 s`), SHA-256 `c2e3f028547a62e1f3d6fb47db91ecd8291aaa6666e1afea507adc700bd0d310`, `AuthenticodeStatus=NotSigned` |
 | **Fase 3** | Build `Release` (`0` advertencias, `0` errores) + suite completa + cero comentarios | **PASS** | `159/159` pruebas aprobadas (`152` unitarias + `7` integración), `ZERO COMMENTS FOUND` |
 
 ---
@@ -40,6 +40,7 @@ Ubicación: `%TEMP%\padforge-release-1.0.0-beta.1\artifacts\`
 
 | Archivo | Tamaño (bytes) | SHA-256 | Firmado |
 | --- | ---: | --- | --- |
+| `PADFORGE-Setup-1.0.0-beta.1-x64.exe` | `93222495` | `c2e3f028547a62e1f3d6fb47db91ecd8291aaa6666e1afea507adc700bd0d310` | No |
 | `PADFORGE-Portable-1.0.0-beta.1-x64.zip` | `123951500` | `547f72da2a45216543f48ac5bbb051f15e6e6707b897975423c2600dcb6548bf` | No |
 | `publish/win-x64/PadForge.Desktop.exe` | `171008` | `aa0896aba550016171f5d2fe4c7dc8dbc6aaad3707a473b8b39fa6954259d521` | No |
 | `publish/win-x64/tools/PadForge.IsolationProbe/PadForge.IsolationProbe.exe` | `162816` | `cf8ebb0d91af861bd832e78b1750de90131433248198b7df2c450f97a092d498` | No |
@@ -67,12 +68,20 @@ Ubicación: `%TEMP%\padforge-release-1.0.0-beta.1\artifacts\`
 - Guías: [INSTALLATION.md](file:///c:/Users/YAMI/projects/padforge-io/docs/INSTALLATION.md), [BUILD_AND_RELEASE.md](file:///c:/Users/YAMI/projects/padforge-io/docs/BUILD_AND_RELEASE.md) y [THIRD-PARTY-NOTICES.md](file:///c:/Users/YAMI/projects/padforge-io/THIRD-PARTY-NOTICES.md).
 - Restricciones cumplidas: sin comentarios en código, sin modificar motor ni perfiles funcionales del repositorio, sin modificar drivers/registro/eFootball, sin activar HidHide, sin instalar PADFORGE en este equipo, sin commits/push/tags/GitHub Releases y sin cerrar Gates A–E con simulaciones.
 
-## 7. Acción requerida para cerrar Fase 2
+## 7. Comando preparado para GitHub Release (borrador pre-release, NO ejecutado)
 
-Para compilar `PADFORGE-Setup-1.0.0-beta.1-x64.exe`, aprueba la instalación de **Inno Setup 6 (`JRSoftware.InnoSetup` `6.7.3`)** mediante:
+Una vez confirmes commit y push de `installer/PadForge.iss`, `docs/SPRINT_05_0_REPORT.md` y `docs/RELEASE_NOTES_v1.0.0-beta.1.md`, sustituye `<COMMIT_OBJETIVO>` por el hash exacto del commit publicado y ejecuta:
 
 ```powershell
-winget install --id JRSoftware.InnoSetup -e --accept-package-agreements --accept-source-agreements
+$art = Join-Path $env:TEMP "padforge-release-1.0.0-beta.1\artifacts"
+gh release create v1.0.0-beta.1 `
+  (Join-Path $art "PADFORGE-Setup-1.0.0-beta.1-x64.exe") `
+  (Join-Path $art "PADFORGE-Portable-1.0.0-beta.1-x64.zip") `
+  (Join-Path $art "SHA256SUMS.txt") `
+  (Join-Path $art "release-manifest.json") `
+  --title "PADFORGE v1.0.0-beta.1" `
+  --notes-file "docs/RELEASE_NOTES_v1.0.0-beta.1.md" `
+  --target "<COMMIT_OBJETIVO>" `
+  --draft `
+  --prerelease
 ```
-
-Una vez instalado, se ejecutará únicamente `.\scripts\Build-Installer.ps1 -Version "1.0.0-beta.1"` (sin instalar PADFORGE) y se actualizarán `SHA256SUMS.txt` y `release-manifest.json`.

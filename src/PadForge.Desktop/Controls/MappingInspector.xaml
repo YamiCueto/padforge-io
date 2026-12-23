@@ -31,7 +31,7 @@
           </ToggleButton>
         </DockPanel>
 
-        <TextBlock Text="Entrada física" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,4" />
+        <TextBlock Text="Entrada lógica capturada" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,4" />
         <Border Background="#0F0E1D" BorderBrush="#2D2950" BorderThickness="1.2" CornerRadius="10" Padding="10,7">
           <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
             <Border Width="26" Height="26" CornerRadius="13" Background="#1C2E2B" BorderBrush="{StaticResource SuccessBrush}" BorderThickness="1.4" Margin="0,0,10,0">
@@ -40,6 +40,7 @@
             <TextBlock Text="{Binding SelectedInputDisplayLabel}" FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" VerticalAlignment="Center" />
           </StackPanel>
         </Border>
+        <TextBlock Text="{Binding SelectedInputClarificationNote}" FontSize="10" Foreground="{StaticResource TextMutedBrush}" TextWrapping="Wrap" Margin="0,3,0,2" />
 
         <TextBlock Text="↓" FontSize="15" FontWeight="Bold" Foreground="{StaticResource TextSecondaryBrush}" HorizontalAlignment="Center" Margin="0,3" />
 
@@ -53,7 +54,7 @@
           </StackPanel>
         </Border>
 
-        <TextBlock Text="{Binding SelectedInputEquivalence}" FontSize="10.5" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,8" />
+        <TextBlock Text="{Binding SelectedInputEquivalence}" FontSize="10.5" Foreground="{StaticResource TextMutedBrush}" TextWrapping="Wrap" Margin="0,0,0,8" />
 
         <TextBlock Text="Elige el destino" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,4" />
         <ItemsControl ItemsSource="{Binding VisualTargetButtons}">

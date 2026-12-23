@@ -38,11 +38,11 @@ public sealed class TrayIconService : IDisposable
         set => _notifyIcon.Visible = value;
     }
 
-    public void UpdateStatus(string title, bool isGameModeActive)
+    public void UpdateStatus(string title, string toggleActionLabel)
     {
         var text = $"PADFORGE — {title}";
         _notifyIcon.Text = text.Length > 63 ? text[..63] : text;
-        _toggleGameModeItem.Text = isGameModeActive ? "Desactivar modo juego" : "Activar modo juego";
+        _toggleGameModeItem.Text = toggleActionLabel;
     }
 
     public void Dispose()

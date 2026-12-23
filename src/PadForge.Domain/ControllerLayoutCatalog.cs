@@ -246,6 +246,44 @@ public static class ControllerLayoutCatalog
         return $"Xbox {xbox} = PlayStation {ps}";
     }
 
+    public static string GetPhysicalPositionLabel(LogicalInput input) =>
+        input switch
+        {
+            LogicalInput.A => "Botón inferior",
+            LogicalInput.B => "Botón derecho",
+            LogicalInput.X => "Botón izquierdo",
+            LogicalInput.Y => "Botón superior",
+            LogicalInput.LeftShoulder => "Hombro izquierdo",
+            LogicalInput.RightShoulder => "Hombro derecho",
+            LogicalInput.LeftTrigger => "Gatillo izquierdo",
+            LogicalInput.RightTrigger => "Gatillo derecho",
+            LogicalInput.LeftThumb => "Click stick izquierdo",
+            LogicalInput.RightThumb => "Click stick derecho",
+            LogicalInput.Back => "Botón vista / menú izq.",
+            LogicalInput.Start => "Botón menú der.",
+            LogicalInput.DPadUp => "Cruceta arriba",
+            LogicalInput.DPadDown => "Cruceta abajo",
+            LogicalInput.DPadLeft => "Cruceta izquierda",
+            LogicalInput.DPadRight => "Cruceta derecha",
+            _ => input.ToString()
+        };
+
+    public static string GetLogicalInputLabel(LogicalInput input) =>
+        GetDisplayLabel(input, ControllerLayoutId.Xbox360);
+
+    public static string GetInputClarificationNote(LogicalInput input, ControllerLayoutId layout)
+    {
+        var logical = GetLogicalInputLabel(input);
+        var shell = GetDisplayLabel(input, layout);
+        var position = GetPhysicalPositionLabel(input);
+        if (layout == ControllerLayoutId.SwitchPro && !string.Equals(logical, shell, StringComparison.Ordinal))
+        {
+            return $"Entrada lógica reportada: {logical} · Etiqueta Nintendo: {shell} · {position}. (Los DATA FROG S80 reportan letras Xbox directamente).";
+        }
+
+        return $"Entrada lógica: {logical} · {position}.";
+    }
+
     public static GamepadButtons ToGamepadButton(LogicalInput input) =>
         input switch
         {

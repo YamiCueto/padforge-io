@@ -62,6 +62,9 @@
               <Border Style="{StaticResource BadgeBorderStyle}" Background="{StaticResource SuccessSoftBrush}" Visibility="{Binding IsGameModeActive, Converter={StaticResource BoolToVis}}" Padding="8,2">
                 <TextBlock Text="{Binding ActiveRoutesBadgeText}" FontSize="10.5" FontWeight="SemiBold" Foreground="#86EFAC" />
               </Border>
+              <Border Style="{StaticResource BadgeBorderStyle}" Background="{StaticResource WarningSoftBrush}" Visibility="{Binding IsSupervisedDiagnosticActive, Converter={StaticResource BoolToVis}}" Padding="8,2">
+                <TextBlock Text="DIAGNÓSTICO SUPERVISADO" FontSize="10.5" FontWeight="SemiBold" Foreground="#FCD34D" />
+              </Border>
             </StackPanel>
             <TextBlock Text="{Binding GameModeSummaryText}" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap" />
             <CheckBox Content="Aislar mandos físicos con HidHide" IsChecked="{Binding UseHidHideIsolation, Mode=TwoWay}" Foreground="{StaticResource TextPrimaryBrush}" FontSize="12" Margin="0,8,0,0" />
@@ -71,8 +74,8 @@
             </TextBlock>
           </StackPanel>
           <StackPanel Grid.Column="1" VerticalAlignment="Center">
-            <Button Style="{StaticResource PrimaryButtonStyle}" Content="ACTIVAR MODO JUEGO" Visibility="{Binding IsNotGameModeActive, Converter={StaticResource BoolToVis}}" Command="{Binding ActivateGameModeCommand}" Padding="20,11" />
-            <Button Style="{StaticResource DangerButtonStyle}" Content="Desactivar modo juego" Visibility="{Binding IsGameModeActive, Converter={StaticResource BoolToVis}}" Command="{Binding DeactivateGameModeCommand}" Padding="20,11" />
+            <Button Style="{StaticResource PrimaryButtonStyle}" Content="ACTIVAR MODO JUEGO" IsEnabled="{Binding CanActivateGameMode}" Visibility="{Binding IsNotAnyRealRoutingActive, Converter={StaticResource BoolToVis}}" Command="{Binding ActivateGameModeCommand}" Padding="20,11" />
+            <Button Style="{StaticResource DangerButtonStyle}" Content="{Binding PrimarySessionButtonText}" Visibility="{Binding IsAnyRealRoutingActive, Converter={StaticResource BoolToVis}}" Command="{Binding DeactivateGameModeCommand}" Padding="20,11" />
           </StackPanel>
         </Grid>
       </Border>

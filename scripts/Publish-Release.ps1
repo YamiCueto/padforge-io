@@ -1,6 +1,6 @@
 param(
-    [string]$Version = "1.0.0-beta.1",
-    [string]$OutputRoot = (Join-Path $env:TEMP "padforge-release-1.0.0-beta.1"),
+    [string]$Version = "1.0.0-beta.2",
+    [string]$OutputRoot = (Join-Path $env:TEMP "padforge-release-1.0.0-beta.2"),
     [string]$Configuration = "Release",
     [string]$Runtime = "win-x64",
     [switch]$CreatePortableZip

@@ -30,9 +30,43 @@ public sealed class JsonProfileStore : IProfileStore
         Directory.CreateDirectory(_directoryPath);
 
         var filePath = GetValidatedPath(profile.ProfileId);
-        await using var stream = File.Create(filePath);
-        await JsonSerializer.SerializeAsync(stream, profile, SerializerOptions, cancellationToken)
-            .ConfigureAwait(false);
+        var tempPath = $"{filePath}.{Guid.NewGuid():N}.tmp";
+        await using (var stream = File.Create(tempPath))
+        {
+            await JsonSerializer.SerializeAsync(stream, profile, SerializerOptions, cancellationToken)
+                .ConfigureAwait(false);
+            await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        File.Move(tempPath, filePath, overwrite: true);
+    }
+
+    public string? CreateBackup(string profileId)
+    {
+        var filePath = GetValidatedPath(profileId);
+        if (!File.Exists(filePath))
+        {
+            return null;
+        }
+
+        var backupDir = Path.Combine(_directoryPath, "backups");
+        Directory.CreateDirectory(backupDir);
+        var backupPath = Path.Combine(backupDir, $"{profileId}-{DateTimeOffset.UtcNow:yyyyMMddHHmmss}.json.bak");
+        File.Copy(filePath, backupPath, overwrite: true);
+        return backupPath;
+    }
+
+    public void RestoreBackup(string profileId, string backupPath)
+    {
+        if (string.IsNullOrWhiteSpace(backupPath) || !File.Exists(backupPath))
+        {
+            return;
+        }
+
+        var filePath = GetValidatedPath(profileId);
+        var tempPath = $"{filePath}.{Guid.NewGuid():N}.restore.tmp";
+        File.Copy(backupPath, tempPath, overwrite: true);
+        File.Move(tempPath, filePath, overwrite: true);
     }
 
     public async Task<MappingProfile?> LoadAsync(string profileId, CancellationToken cancellationToken)

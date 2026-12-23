@@ -1,6 +1,6 @@
 param(
-    [string]$Version = "1.0.0-beta.1",
-    [string]$PublishRoot = (Join-Path $env:TEMP "padforge-release-1.0.0-beta.1"),
+    [string]$Version = "1.0.0-beta.2",
+    [string]$PublishRoot = (Join-Path $env:TEMP "padforge-release-1.0.0-beta.2"),
     [string]$Runtime = "win-x64"
 )
 

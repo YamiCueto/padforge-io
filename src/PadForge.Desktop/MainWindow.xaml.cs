@@ -77,7 +77,7 @@ public partial class MainWindow : Window
     {
         if (DataContext is MainViewModel vm && _trayIcon is not null)
         {
-            _trayIcon.UpdateStatus(vm.OperationalTitle, vm.IsGameModeActive);
+            _trayIcon.UpdateStatus(vm.OperationalTitle, vm.TrayToggleActionLabel);
         }
     }
 

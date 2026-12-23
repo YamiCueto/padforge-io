@@ -37,12 +37,26 @@
         </StackPanel>
       </Border>
 
+      <Border Style="{StaticResource CardStyle}" Margin="0,0,0,14">
+        <StackPanel>
+          <TextBlock Text="Copia de seguridad y restauración" Style="{StaticResource SectionTitleStyle}" Margin="0,0,0,6" />
+          <TextBlock Text="Exporta o importa perfiles personalizados, plantillas visuales, asignaciones y preferencias en JSON versionado (sin incluir HidHide, registros de recuperación, sesiones activas ni logs)." Style="{StaticResource BodyTextStyle}" TextWrapping="Wrap" Margin="0,0,0,8" />
+          <CheckBox Content="Incluir identidades físicas locales al exportar (opcional para el mismo equipo)" IsChecked="{Binding IncludePhysicalKeysInExport, Mode=TwoWay}" Foreground="{StaticResource TextSecondaryBrush}" FontSize="12" Margin="0,0,0,10" />
+          <WrapPanel>
+            <Button Style="{StaticResource PrimaryButtonStyle}" Content="Exportar configuración" Margin="0,0,10,8" Command="{Binding ExportConfigurationCommand}" />
+            <Button Style="{StaticResource SecondaryButtonStyle}" Content="Importar configuración" Margin="0,0,10,8" Command="{Binding ImportConfigurationCommand}" />
+            <Button Style="{StaticResource DangerButtonStyle}" Content="Restaurar valores de fábrica" Margin="0,0,0,8" Command="{Binding RestoreFactoryDefaultsCommand}" />
+          </WrapPanel>
+          <TextBlock Text="{Binding BackupStatusMessage}" Style="{StaticResource CaptionTextStyle}" TextWrapping="Wrap" Margin="0,4,0,0" />
+        </StackPanel>
+      </Border>
+
       <Border Style="{StaticResource CardStyle}">
         <StackPanel>
           <TextBlock Text="Almacenamiento local" Style="{StaticResource SectionTitleStyle}" Margin="0,0,0,6" />
           <TextBlock Text="Tus perfiles se guardan en esta carpeta:" Style="{StaticResource CaptionTextStyle}" />
           <TextBlock Text="{Binding ProfileDirectoryPath}" FontFamily="{StaticResource MonoFont}" FontSize="12" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,4,0,10" TextWrapping="Wrap" />
-          <TextBlock Text="La salida hacia juegos reales sigue deshabilitada hasta completar las pruebas de compatibilidad." Style="{StaticResource BodyTextStyle}" />
+          <TextBlock Text="{Binding OperationalDescription}" Style="{StaticResource BodyTextStyle}" />
         </StackPanel>
       </Border>
     </StackPanel>

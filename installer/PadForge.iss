@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "1.0.0-beta.1"
+  #define AppVersion "1.0.0-beta.2"
 #endif
 #ifndef PublishDir
   #define PublishDir "..\artifacts\publish\win-x64"
@@ -29,7 +29,7 @@ SolidCompression=yes
 WizardStyle=modern
 CloseApplications=no
 RestartApplications=no
-LicenseFile=..\THIRD-PARTY-NOTICES.md
+LicenseFile=..\THIRD-PARTY-NOTICES.txt
 
 [Languages]
 Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
@@ -53,6 +53,9 @@ const
   ViGEmBusDriverPath = 'System32\drivers\ViGEmBus.sys';
   HidHideCliPath = 'C:\Program Files\Nefarius Software Solutions\HidHide\x64\HidHideCLI.exe';
   GameInputDllPath = 'System32\GameInputRedist.dll';
+  HidHideStateOff = 0;
+  HidHideStateOn = 1;
+  HidHideStateUnknown = 2;
 
 function IsPadForgeRunning(): Boolean;
 begin
@@ -67,23 +70,67 @@ begin
   Result := FileExists(RecoveryPath);
 end;
 
-function IsHidHideCloakOn(): Boolean;
+function GetHidHideCloakState(): Integer;
 var
   ResultCode: Integer;
   TempFile: string;
   Content: AnsiString;
+  Text: string;
 begin
-  Result := False;
   if not FileExists(HidHideCliPath) then
-    Exit;
-
-  TempFile := ExpandConstant('{tmp}\padforge-hh-state.txt');
-  if Exec(ExpandConstant('{cmd}'), '/C ""' + HidHideCliPath + '" --cloak-state > "' + TempFile + '" < NUL"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
   begin
-    if LoadStringFromFile(TempFile, Content) then
-      Result := Pos('--cloak-on', String(Content)) > 0;
+    Result := HidHideStateOff;
+    Exit;
   end;
+
+  Result := HidHideStateUnknown;
+  TempFile := ExpandConstant('{tmp}\padforge-hh-state.txt');
   DeleteFile(TempFile);
+
+  if Exec(ExpandConstant('{cmd}'), '/C ""' + HidHideCliPath + '" --cloak-state > "' + TempFile + '" 2>&1 < NUL"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    if (ResultCode = 0) and LoadStringFromFile(TempFile, Content) then
+    begin
+      Text := LowerCase(String(Content));
+      if Pos('--cloak-on', Text) > 0 then
+        Result := HidHideStateOn
+      else if Pos('--cloak-off', Text) > 0 then
+        Result := HidHideStateOff
+      else
+        Result := HidHideStateUnknown;
+    end;
+  end;
+
+  DeleteFile(TempFile);
+end;
+
+function CheckIsolationSafetyBlock(ActionName: string): Boolean;
+var
+  CloakState: Integer;
+begin
+  Result := True;
+
+  if HasPendingRecoveryRecord() then
+  begin
+    MsgBox('Se detectó un registro de recuperación pendiente en %LOCALAPPDATA%\PADFORGE-IO\isolation-recovery.json.' + #13#10 + 'Abre PADFORGE, recupera o restaura HidHide y vuelve a intentar ' + ActionName + '.', mbError, MB_OK);
+    Result := False;
+    Exit;
+  end;
+
+  CloakState := GetHidHideCloakState();
+  if CloakState = HidHideStateOn then
+  begin
+    MsgBox('HidHide tiene el ocultamiento activo (--cloak-on) a nivel de equipo.' + #13#10 + 'Por seguridad, desactiva o revisa el aislamiento en HidHide/PADFORGE antes de ' + ActionName + '.', mbError, MB_OK);
+    Result := False;
+    Exit;
+  end;
+
+  if CloakState = HidHideStateUnknown then
+  begin
+    MsgBox('No se pudo verificar el estado actual de HidHide (consulta fallida o salida inesperada).' + #13#10 + 'Por seguridad, no se continuará con ' + ActionName + ' hasta poder confirmar que HidHide está en --cloak-off o desinstalado.', mbError, MB_OK);
+    Result := False;
+    Exit;
+  end;
 end;
 
 function InitializeSetup(): Boolean;
@@ -94,6 +141,12 @@ begin
   if IsPadForgeRunning() then
   begin
     MsgBox('PADFORGE está en ejecución actualmente. Ciérralo normalmente (sin forzar terminación) antes de instalar o actualizar.', mbError, MB_OK);
+    Result := False;
+    Exit;
+  end;
+
+  if not CheckIsolationSafetyBlock('instalar o actualizar') then
+  begin
     Result := False;
     Exit;
   end;
@@ -125,16 +178,8 @@ begin
     Exit;
   end;
 
-  if HasPendingRecoveryRecord() then
+  if not CheckIsolationSafetyBlock('desinstalar') then
   begin
-    MsgBox('Se detectó un registro de recuperación pendiente en %LOCALAPPDATA%\PADFORGE-IO\isolation-recovery.json.' + #13#10 + 'Abre PADFORGE, recupera o restaura HidHide y vuelve a intentar la desinstalación.', mbError, MB_OK);
-    Result := False;
-    Exit;
-  end;
-
-  if IsHidHideCloakOn() then
-  begin
-    MsgBox('HidHide tiene el ocultamiento activo (--cloak-on) a nivel de equipo.' + #13#10 + 'Por seguridad, desactiva o revisa el aislamiento en HidHide/PADFORGE antes de desinstalar.', mbError, MB_OK);
     Result := False;
     Exit;
   end;

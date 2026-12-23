@@ -24,6 +24,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private readonly IStructuredLogger _logger;
     private readonly VirtualLabService _virtualLab;
     private string _logStatusMessage = "Registro JSONL activo (traza de pulsaciones desactivada por defecto).";
+    private string _backupStatusMessage = "Exporta tus perfiles y preferencias en formato JSON portable (schemaVersion=1).";
+    private bool _includePhysicalKeysInExport;
     private bool _anonymizeDiagnosticExport = true;
     private bool _hasOrphanHidHideState;
     private HidHideOrphanDiagnosis? _lastOrphanDiagnosis;
@@ -214,7 +216,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         DeactivateGameModeCommand = new RelayCommand(() => _ = StopRealRoutingAsync());
         ToggleGameModeCommand = new RelayCommand(() =>
         {
-            if (IsGameModeActive)
+            if (IsAnyRealRoutingActive)
             {
                 _ = StopRealRoutingAsync();
             }
@@ -231,6 +233,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         ClearHistoricalLogsCommand = new RelayCommand(() => _ = ClearHistoricalLogsAsync());
         DiagnoseOrphanStateCommand = new RelayCommand(() => _ = DiagnoseOrphanStateAsync());
         RestoreOrphanBaselineCommand = new RelayCommand(() => _ = RestoreOrphanBaselineAsync());
+        ExportConfigurationCommand = new RelayCommand(() => _ = ExportConfigurationAsync());
+        ImportConfigurationCommand = new RelayCommand(() => _ = ImportConfigurationAsync());
+        RestoreFactoryDefaultsCommand = new RelayCommand(() => _ = RestoreFactoryDefaultsAsync());
 
         UndoCommand = new RelayCommand(UndoEdit, () => CanUndo);
         RedoCommand = new RelayCommand(RedoEdit, () => CanRedo);
@@ -348,6 +353,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public RelayCommand DiagnoseOrphanStateCommand { get; }
 
     public RelayCommand RestoreOrphanBaselineCommand { get; }
+
+    public RelayCommand ExportConfigurationCommand { get; }
+
+    public RelayCommand ImportConfigurationCommand { get; }
+
+    public RelayCommand RestoreFactoryDefaultsCommand { get; }
 
     public event Action<string>? GlobalHotkeyRegistrationRequested;
 
@@ -494,7 +505,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     public int ConnectedControllersCount => Controllers.Count(c => c.IsConnected);
 
-    public string ConnectedControllersSummary => SpanishText.FormatConnectedControllers(ConnectedControllersCount);
+    public string ConnectedControllersSummary =>
+        ActiveMode == CaptureMode.Simulated
+            ? SpanishText.FormatSimulatedControllers(ConnectedControllersCount)
+            : SpanishText.FormatConnectedControllers(ConnectedControllersCount);
 
     public string ActiveProfileLabel => EditingProfile?.Name ?? SelectedProfile?.Name ?? "Predeterminado";
 
@@ -626,10 +640,13 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     }
 
     public string SelectedInputDisplayLabel =>
-        ControllerLayoutCatalog.GetDisplayLabel(_selectedLogicalInput, EditorLayoutId);
+        ControllerLayoutCatalog.GetLogicalInputLabel(_selectedLogicalInput);
 
     public string SelectedInputShortSymbol =>
-        ControllerLayoutCatalog.GetShortSymbol(_selectedLogicalInput, EditorLayoutId);
+        ControllerLayoutCatalog.GetLogicalInputLabel(_selectedLogicalInput);
+
+    public string SelectedInputClarificationNote =>
+        ControllerLayoutCatalog.GetInputClarificationNote(_selectedLogicalInput, EditorLayoutId);
 
     public string SelectedTargetShortSymbol =>
         ControllerLayoutCatalog.GetShortSymbol(_selectedTargetInput, ControllerLayoutId.Xbox360);
@@ -641,7 +658,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         $"{SelectedInputShortSymbol} → {SelectedTargetShortSymbol}";
 
     public string SelectedInputEquivalence =>
-        ControllerLayoutCatalog.GetEquivalenceLabel(_selectedLogicalInput);
+        ControllerLayoutCatalog.GetEquivalenceLabel(_selectedTargetInput);
 
     public bool IsSelectedInputTrigger => ControllerLayoutCatalog.IsTrigger(_selectedLogicalInput);
 
@@ -830,7 +847,35 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     public bool IsSupervisedDiagnosticActive => _session.IsSupervisedDiagnosticActive;
 
+    public bool IsAnyRealRoutingActive => _session.IsRealRoutingActive || _session.IsGameModeActive || _session.IsSupervisedDiagnosticActive;
+
+    public bool IsNotAnyRealRoutingActive => !IsAnyRealRoutingActive;
+
+    public bool CanActivateGameMode => !IsAnyRealRoutingActive && !HasPendingRecovery;
+
     public bool IsNotGameModeActive => !_session.IsGameModeActive;
+
+    public string PrimarySessionButtonText =>
+        IsGameModeActive
+            ? "Desactivar modo juego"
+            : (IsSupervisedDiagnosticActive
+                ? "Detener diagnóstico supervisado"
+                : (IsRealRoutingActive ? "Detener enrutamiento" : "ACTIVAR MODO JUEGO"));
+
+    public string TrayToggleActionLabel =>
+        IsAnyRealRoutingActive ? PrimarySessionButtonText : "Activar modo juego";
+
+    public string BackupStatusMessage
+    {
+        get => _backupStatusMessage;
+        private set => SetProperty(ref _backupStatusMessage, value);
+    }
+
+    public bool IncludePhysicalKeysInExport
+    {
+        get => _includePhysicalKeysInExport;
+        set => SetProperty(ref _includePhysicalKeysInExport, value);
+    }
 
     public bool IsRemapTraceEnabled
     {
@@ -1298,9 +1343,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private void RefreshEditorSymbols()
     {
+        OnPropertyChanged(nameof(SelectedInputDisplayLabel));
         OnPropertyChanged(nameof(SelectedInputShortSymbol));
+        OnPropertyChanged(nameof(SelectedInputClarificationNote));
         OnPropertyChanged(nameof(SelectedTargetShortSymbol));
         OnPropertyChanged(nameof(SelectedTargetDisplayLabel));
+        OnPropertyChanged(nameof(SelectedInputEquivalence));
         OnPropertyChanged(nameof(EditorCalloutText));
         foreach (var chip in VisualTargetButtons)
         {
@@ -1714,6 +1762,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private async Task ImportProfileAsync()
     {
+        if (IsAnyRealRoutingActive)
+        {
+            StatusMessage = "Bloqueado: detén el enrutamiento o diagnóstico supervisado antes de importar perfiles.";
+            return;
+        }
+
         var dialog = new OpenFileDialog
         {
             Filter = "Perfiles JSON (*.json)|*.json",
@@ -1724,30 +1778,115 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        var imported = await _profileStore.ImportFromFileAsync(dialog.FileName, CancellationToken.None);
-        if (imported is null || string.IsNullOrWhiteSpace(imported.Name))
+        string rawJson;
+        try
         {
-            StatusMessage = "No se pudo importar el perfil JSON seleccionado.";
+            var info = new FileInfo(dialog.FileName);
+            if (info.Length > ProfileImportService.MaxProfileJsonBytes)
+            {
+                StatusMessage = $"El archivo excede el tamaño máximo permitido ({ProfileImportService.MaxProfileJsonBytes / 1024} KB).";
+                _logger.Log(StructuredLogLevel.Warning, "Profile", "ImportRejected", StatusMessage, result: "TooLarge");
+                return;
+            }
+
+            rawJson = await File.ReadAllTextAsync(dialog.FileName, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"No se pudo leer el archivo JSON: {ex.Message}";
+            _logger.Log(StructuredLogLevel.Error, "Profile", "ImportRejected", StatusMessage, result: "ReadError");
             return;
         }
 
-        var safeId = SanitizeProfileId(string.IsNullOrWhiteSpace(imported.ProfileId) ? imported.Name : imported.ProfileId);
-        var normalized = imported with { ProfileId = safeId };
-        await _profileStore.SaveAsync(normalized, CancellationToken.None);
-        var existing = Profiles.FirstOrDefault(p => p.ProfileId == safeId);
-        if (existing is not null)
+        var validation = ProfileImportService.ValidateJson(rawJson, Profiles.Select(p => p.Profile).ToArray());
+        if (!validation.IsValid || validation.Profile is null)
         {
-            existing.Profile = normalized;
-            SelectedProfile = existing;
+            StatusMessage = $"Perfil rechazado: {validation.ErrorMessage}";
+            _logger.Log(StructuredLogLevel.Warning, "Profile", "ImportRejected", validation.ErrorMessage, result: "Invalid");
+            return;
+        }
+
+        var candidate = validation.Profile;
+        if (validation.HasIdConflict)
+        {
+            var choice = MessageBox.Show(
+                $"Ya existe un perfil con ID '{candidate.ProfileId}' ('{validation.ExistingProfileName}').\n\n" +
+                $"Perfil a importar: {candidate.Name}\nReglas: {validation.RuleSummary}\n\n" +
+                "Sí = Reemplazar (se crea respaldo .bak)\nNo = Importar como copia\nCancelar = Abortar",
+                "Conflicto al importar perfil",
+                MessageBoxButton.YesNoCancel,
+                MessageBoxImage.Warning);
+
+            if (choice == MessageBoxResult.Cancel)
+            {
+                _logger.Log(StructuredLogLevel.Information, "Profile", "ImportCancelled", $"Importación cancelada por usuario ({candidate.ProfileId}).", profileId: candidate.ProfileId, result: "Cancelled");
+                StatusMessage = "Importación de perfil cancelada.";
+                return;
+            }
+
+            if (choice == MessageBoxResult.No)
+            {
+                var copyId = ProfileImportService.BuildCopyProfileId(candidate.ProfileId, Profiles.Select(p => p.Profile).ToArray());
+                candidate = candidate with { ProfileId = copyId, Name = $"{candidate.Name} (Copia)" };
+            }
         }
         else
         {
-            var item = new ProfileItemViewModel(normalized);
-            Profiles.Add(item);
-            SelectedProfile = item;
+            var confirm = MessageBox.Show(
+                $"Vista previa del perfil:\n\nNombre: {candidate.Name}\nID: {candidate.ProfileId}\nReglas: {validation.RuleSummary}\n\n¿Importar este perfil?",
+                "Confirmar importación",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question);
+            if (confirm != MessageBoxResult.Yes)
+            {
+                _logger.Log(StructuredLogLevel.Information, "Profile", "ImportCancelled", $"Importación cancelada por usuario ({candidate.ProfileId}).", profileId: candidate.ProfileId, result: "Cancelled");
+                StatusMessage = "Importación de perfil cancelada.";
+                return;
+            }
         }
 
-        StatusMessage = $"Perfil '{normalized.Name}' importado correctamente.";
+        string? backupPath = null;
+        try
+        {
+            backupPath = _profileStore.CreateBackup(candidate.ProfileId);
+            await _profileStore.SaveAsync(candidate, CancellationToken.None);
+            var reloaded = await _profileStore.LoadAsync(candidate.ProfileId, CancellationToken.None);
+            if (reloaded is null)
+            {
+                throw new InvalidOperationException("No se pudo verificar el perfil guardado tras la escritura.");
+            }
+
+            var existing = Profiles.FirstOrDefault(p => string.Equals(p.ProfileId, candidate.ProfileId, StringComparison.OrdinalIgnoreCase));
+            if (existing is not null)
+            {
+                existing.Profile = reloaded;
+                SelectedProfile = existing;
+                UpdateControllerProfileNames();
+                foreach (var card in Controllers.Where(c => string.Equals(c.AssignedProfileId, reloaded.ProfileId, StringComparison.OrdinalIgnoreCase)))
+                {
+                    ApplyProfileToCoordinator(card.PersistentKey, reloaded.ProfileId);
+                }
+            }
+            else
+            {
+                var item = new ProfileItemViewModel(reloaded);
+                Profiles.Add(item);
+                SelectedProfile = item;
+            }
+
+            _logger.Log(StructuredLogLevel.Information, "Profile", "Imported", $"Perfil '{reloaded.Name}' importado ({validation.RuleSummary}).", profileId: reloaded.ProfileId, result: "OK");
+            StatusMessage = $"Perfil '{reloaded.Name}' importado correctamente.";
+        }
+        catch (Exception ex)
+        {
+            if (backupPath is not null)
+            {
+                _profileStore.RestoreBackup(candidate.ProfileId, backupPath);
+            }
+
+            _logger.Log(StructuredLogLevel.Error, "Profile", "ImportRolledBack", ex.Message, profileId: candidate.ProfileId, result: "RolledBack");
+            StatusMessage = $"Error importando perfil (respaldo restaurado): {ex.Message}";
+        }
     }
 
     private async Task ExportProfileAsync()
@@ -1898,6 +2037,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private async Task ActivateGameModeAsync()
     {
+        if (IsAnyRealRoutingActive)
+        {
+            StatusMessage = "Ya hay un enrutamiento o diagnóstico supervisado activo. Detenlo antes de reactivar.";
+            return;
+        }
+
         if (HasPendingRecovery)
         {
             StatusMessage = "Recupera primero la sesión interrumpida de HidHide desde Diagnóstico.";
@@ -1948,9 +2093,210 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(OperationalTone));
         OnPropertyChanged(nameof(IsGameModeActive));
         OnPropertyChanged(nameof(IsSupervisedDiagnosticActive));
+        OnPropertyChanged(nameof(IsAnyRealRoutingActive));
+        OnPropertyChanged(nameof(IsNotAnyRealRoutingActive));
+        OnPropertyChanged(nameof(CanActivateGameMode));
         OnPropertyChanged(nameof(IsNotGameModeActive));
         OnPropertyChanged(nameof(IsRealRoutingActive));
+        OnPropertyChanged(nameof(PrimarySessionButtonText));
+        OnPropertyChanged(nameof(TrayToggleActionLabel));
         OperationalStatusChanged?.Invoke();
+    }
+
+    private async Task ExportConfigurationAsync()
+    {
+        var dialog = new SaveFileDialog
+        {
+            Filter = "Copia de configuración PADFORGE (*.json)|*.json",
+            FileName = $"padforge-config-v1-{DateTime.UtcNow:yyyyMMdd}.json",
+            Title = "Exportar configuración"
+        };
+        if (dialog.ShowDialog() != true)
+        {
+            return;
+        }
+
+        try
+        {
+            var appPrefs = new PortableAppPreferences(
+                DefaultLayout,
+                UiRefreshIntervalMs,
+                MinimizeToTray,
+                EmergencyHotkeyText,
+                GlobalEmergencyHotkeyText,
+                ActiveMode.ToString());
+            var version = typeof(MainViewModel).Assembly.GetName().Version?.ToString() ?? "1.0.0.0";
+            var json = ConfigurationPortabilityService.SerializeBundle(
+                Profiles.Select(p => p.Profile).ToArray(),
+                _preferencesByKey.Values.ToArray(),
+                appPrefs,
+                version,
+                IncludePhysicalKeysInExport);
+            await File.WriteAllTextAsync(dialog.FileName, json, CancellationToken.None);
+            _logger.Log(StructuredLogLevel.Information, "ConfigBackup", "Exported", $"Configuración exportada (includePhysicalKeys={IncludePhysicalKeysInExport}).", result: "OK");
+            BackupStatusMessage = $"Configuración exportada: {dialog.FileName}";
+            StatusMessage = BackupStatusMessage;
+        }
+        catch (Exception ex)
+        {
+            BackupStatusMessage = $"Error exportando configuración: {ex.Message}";
+            _logger.Log(StructuredLogLevel.Error, "ConfigBackup", "ExportFailed", ex.Message, result: "Error");
+        }
+    }
+
+    private async Task ImportConfigurationAsync()
+    {
+        if (IsAnyRealRoutingActive)
+        {
+            BackupStatusMessage = "Bloqueado: detén el enrutamiento o diagnóstico supervisado antes de importar configuración.";
+            StatusMessage = BackupStatusMessage;
+            return;
+        }
+
+        var dialog = new OpenFileDialog
+        {
+            Filter = "Copia de configuración PADFORGE (*.json)|*.json",
+            Title = "Importar configuración"
+        };
+        if (dialog.ShowDialog() != true)
+        {
+            return;
+        }
+
+        string json;
+        try
+        {
+            var info = new FileInfo(dialog.FileName);
+            if (info.Length > ConfigurationPortabilityService.MaxBundleBytes)
+            {
+                BackupStatusMessage = $"Archivo demasiado grande (máx. {ConfigurationPortabilityService.MaxBundleBytes / 1024} KB).";
+                return;
+            }
+
+            json = await File.ReadAllTextAsync(dialog.FileName, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            BackupStatusMessage = $"Error leyendo archivo: {ex.Message}";
+            return;
+        }
+
+        var validation = ConfigurationPortabilityService.ValidateAndParse(json, Profiles.Select(p => p.Profile).ToArray());
+        if (!validation.IsValid || validation.Bundle is null)
+        {
+            BackupStatusMessage = $"Configuración rechazada: {validation.ErrorMessage}";
+            _logger.Log(StructuredLogLevel.Warning, "ConfigBackup", "Rejected", validation.ErrorMessage, result: "Invalid");
+            return;
+        }
+
+        var confirm = MessageBox.Show(
+            $"Resumen de la copia (schemaVersion={validation.Bundle.SchemaVersion}):\n{validation.Summary}\n\n" +
+            "Se creará respaldo previo de perfiles. No se activará Modo Juego ni HidHide automáticamente.\n¿Deseas importar esta configuración?",
+            "Confirmar restauración de configuración",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Question);
+        if (confirm != MessageBoxResult.Yes)
+        {
+            return;
+        }
+
+        var backups = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            foreach (var profile in validation.Bundle.Profiles)
+            {
+                var bak = _profileStore.CreateBackup(profile.ProfileId);
+                if (bak is not null)
+                {
+                    backups[profile.ProfileId] = bak;
+                }
+
+                await _profileStore.SaveAsync(profile, CancellationToken.None);
+                var existing = Profiles.FirstOrDefault(p => string.Equals(p.ProfileId, profile.ProfileId, StringComparison.OrdinalIgnoreCase));
+                if (existing is not null)
+                {
+                    existing.Profile = profile;
+                }
+                else
+                {
+                    Profiles.Add(new ProfileItemViewModel(profile));
+                }
+            }
+
+            foreach (var a in validation.Bundle.DeviceAssignments)
+            {
+                if (!string.IsNullOrWhiteSpace(a.OptionalPhysicalKey))
+                {
+                    _preferencesByKey[a.OptionalPhysicalKey] = new DevicePreferences(a.OptionalPhysicalKey, a.AliasName, a.VisualLayout, a.AssignedProfileId);
+                }
+            }
+
+            await _preferencesStore.SaveAllAsync(_preferencesByKey.Values.ToArray(), CancellationToken.None);
+            DefaultLayout = validation.Bundle.Preferences.DefaultLayout;
+            UiRefreshIntervalMs = validation.Bundle.Preferences.UiRefreshIntervalMs;
+            MinimizeToTray = validation.Bundle.Preferences.MinimizeToTray;
+            EmergencyHotkeyText = validation.Bundle.Preferences.EmergencyHotkey;
+            GlobalEmergencyHotkeyText = validation.Bundle.Preferences.GlobalEmergencyHotkey;
+            UpdateControllerProfileNames();
+
+            _logger.Log(StructuredLogLevel.Information, "ConfigBackup", "Imported", validation.Summary, result: "OK");
+            BackupStatusMessage = $"Configuración importada ({validation.Summary}).";
+            StatusMessage = BackupStatusMessage;
+        }
+        catch (Exception ex)
+        {
+            foreach (var kv in backups)
+            {
+                _profileStore.RestoreBackup(kv.Key, kv.Value);
+            }
+
+            _logger.Log(StructuredLogLevel.Error, "ConfigBackup", "ImportRolledBack", ex.Message, result: "RolledBack");
+            BackupStatusMessage = $"Error importando configuración (respaldos restaurados): {ex.Message}";
+        }
+    }
+
+    private async Task RestoreFactoryDefaultsAsync()
+    {
+        if (IsAnyRealRoutingActive)
+        {
+            BackupStatusMessage = "Bloqueado: detén el enrutamiento antes de restaurar valores de fábrica.";
+            return;
+        }
+
+        var confirm = MessageBox.Show(
+            "Se restaurarán los perfiles de fábrica y las preferencias generales de la aplicación (con respaldo previo de perfiles).\nNo se modificará HidHide ni los drivers.\n¿Continuar?",
+            "Restaurar valores de fábrica",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning);
+        if (confirm != MessageBoxResult.Yes)
+        {
+            return;
+        }
+
+        foreach (var seed in DefaultProfilesFactory.CreateSeedProfiles())
+        {
+            _profileStore.CreateBackup(seed.ProfileId);
+            await _profileStore.SaveAsync(seed, CancellationToken.None);
+            var existing = Profiles.FirstOrDefault(p => string.Equals(p.ProfileId, seed.ProfileId, StringComparison.OrdinalIgnoreCase));
+            if (existing is not null)
+            {
+                existing.Profile = seed;
+            }
+            else
+            {
+                Profiles.Add(new ProfileItemViewModel(seed));
+            }
+        }
+
+        DefaultLayout = ControllerLayoutId.Xbox360;
+        UiRefreshIntervalMs = 33;
+        MinimizeToTray = false;
+        EmergencyHotkeyText = "Ctrl+Shift+F12";
+        GlobalEmergencyHotkeyText = "Ctrl+Alt+Shift+F10";
+        UpdateControllerProfileNames();
+        _logger.Log(StructuredLogLevel.Warning, "ConfigBackup", "FactoryReset", "Valores de fábrica restaurados por usuario.", result: "OK");
+        BackupStatusMessage = "Valores de fábrica restaurados correctamente.";
+        StatusMessage = BackupStatusMessage;
     }
 
     private void OpenLogsFolder()

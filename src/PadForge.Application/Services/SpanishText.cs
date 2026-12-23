@@ -10,6 +10,14 @@ public static class SpanishText
             _ => $"{count} mandos conectados"
         };
 
+    public static string FormatSimulatedControllers(int count) =>
+        count switch
+        {
+            0 => "0 mandos simulados",
+            1 => "1 mando simulado",
+            _ => $"{count} mandos simulados"
+        };
+
     public static string FormatRuleCount(int buttonCount, int triggerCount)
     {
         var buttons = buttonCount == 1 ? "1 botón" : $"{buttonCount} botones";
