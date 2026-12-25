@@ -213,6 +213,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         NeutralizeRealVirtualsCommand = new RelayCommand(() => _ = NeutralizeExperimentalVirtualsAsync());
         RemoveRealVirtualsCommand = new RelayCommand(() => _ = RemoveAllRealVirtualsAsync());
         ActivateGameModeCommand = new RelayCommand(() => _ = ActivateGameModeAsync());
+        StartSupervisedDiagnosticCommand = new RelayCommand(() => _ = StartSupervisedDiagnosticAsync());
         DeactivateGameModeCommand = new RelayCommand(() => _ = StopRealRoutingAsync());
         ToggleGameModeCommand = new RelayCommand(() =>
         {
@@ -333,6 +334,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public RelayCommand RemoveRealVirtualsCommand { get; }
 
     public RelayCommand ActivateGameModeCommand { get; }
+
+    public RelayCommand StartSupervisedDiagnosticCommand { get; }
 
     public RelayCommand DeactivateGameModeCommand { get; }
 
@@ -855,6 +858,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     public bool IsNotGameModeActive => !_session.IsGameModeActive;
 
+    public bool CanOfferSupervisedRetry => _session.LastActivationCanOfferSupervised && !IsAnyRealRoutingActive;
+
     public string PrimarySessionButtonText =>
         IsGameModeActive
             ? "Desactivar modo juego"
@@ -1145,13 +1150,13 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         SelectedController = null;
         RealRouteController1 = null;
         RealRouteController2 = null;
+        StatusMessage = await _session.SwitchPreviewModeAsync(mode);
+        NotifyOperationalStatusChanged();
         OnPropertyChanged(nameof(HasControllers));
         OnPropertyChanged(nameof(HasNoControllers));
         OnPropertyChanged(nameof(ConnectedControllersCount));
         OnPropertyChanged(nameof(ConnectedControllersSummary));
         OnPropertyChanged(nameof(FooterConnectionLabel));
-
-        StatusMessage = await _session.SwitchPreviewModeAsync(mode);
         OnPropertyChanged(nameof(NeutralizeCount));
         RefreshUiFromSnapshot();
     }
@@ -2037,6 +2042,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private async Task ActivateGameModeAsync()
     {
+        if (ActiveMode == CaptureMode.Simulated)
+        {
+            StatusMessage = "En modo Simulado no se activa Modo Juego ni HidHide. Cambia a GameInput v4 en la barra superior.";
+            return;
+        }
+
         if (IsAnyRealRoutingActive)
         {
             StatusMessage = "Ya hay un enrutamiento o diagnóstico supervisado activo. Detenlo antes de reactivar.";
@@ -2064,6 +2075,34 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             ActiveMode = CaptureMode.GameInputV4;
         }
 
+        NotifyOperationalStatusChanged();
+        RefreshLifecycleLog();
+    }
+
+    private async Task StartSupervisedDiagnosticAsync()
+    {
+        if (ActiveMode == CaptureMode.Simulated)
+        {
+            StatusMessage = "Cambia a GameInput v4 antes de iniciar Diagnóstico supervisado.";
+            return;
+        }
+
+        if (IsAnyRealRoutingActive)
+        {
+            StatusMessage = "Ya hay una sesión activa. Detenla primero.";
+            return;
+        }
+
+        if (HasPendingRecovery)
+        {
+            StatusMessage = "Recupera primero la sesión pendiente de HidHide desde Diagnóstico.";
+            return;
+        }
+
+        var routes = BuildSelectedRoutes();
+        var (_, message) = await _session.StartSupervisedDiagnosticAsync(routes, useHidHideIsolation: _useHidHideIsolation);
+        RealRoutingStatus = message;
+        StatusMessage = message;
         NotifyOperationalStatusChanged();
         RefreshLifecycleLog();
     }
@@ -2096,6 +2135,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(IsAnyRealRoutingActive));
         OnPropertyChanged(nameof(IsNotAnyRealRoutingActive));
         OnPropertyChanged(nameof(CanActivateGameMode));
+        OnPropertyChanged(nameof(CanOfferSupervisedRetry));
         OnPropertyChanged(nameof(IsNotGameModeActive));
         OnPropertyChanged(nameof(IsRealRoutingActive));
         OnPropertyChanged(nameof(PrimarySessionButtonText));

@@ -11,11 +11,11 @@ public sealed class SimulatedInputCaptureSource : IInputCaptureSource
     [
         new(
             new DeviceDescriptor(
-                "USB\\VID_045E&PID_028E\\000000000001",
-                "USB\\ROOT_HUB30\\4&43afe80&0&0",
+                "USB\\VID_045E&PID_028E\\SIM_PAD_0001",
+                "USB\\ROOT_HUB30\\SIM_HUB_0",
                 "USB",
-                "PCIROOT(80)#PCI(1400)#USBROOT(0)#USB(2)",
-                "000000000001",
+                "SIMROOT(0)#SIM(1)",
+                "SIM0001",
                 "045E",
                 "028E",
                 "xusb22.inf",
@@ -25,11 +25,11 @@ public sealed class SimulatedInputCaptureSource : IInputCaptureSource
             phaseOffset: 0),
         new(
             new DeviceDescriptor(
-                "USB\\VID_045E&PID_028E\\5&230B0289&0&7",
-                "USB\\ROOT_HUB30\\4&43afe80&0&0",
+                "USB\\VID_045E&PID_028E\\SIM_PAD_0002",
+                "USB\\ROOT_HUB30\\SIM_HUB_0",
                 "USB",
-                "PCIROOT(80)#PCI(1400)#USBROOT(0)#USB(7)",
-                string.Empty,
+                "SIMROOT(0)#SIM(2)",
+                "SIM0002",
                 "045E",
                 "028E",
                 "xusb22.inf",

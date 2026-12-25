@@ -80,6 +80,20 @@
         </Grid>
       </Border>
 
+      <Border Style="{StaticResource CardStyle}" Background="{StaticResource WarningSoftBrush}" BorderBrush="{StaticResource WarningBrush}" Visibility="{Binding CanOfferSupervisedRetry, Converter={StaticResource BoolToVis}}" Margin="0,0,0,14">
+        <Grid>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="Auto" />
+          </Grid.ColumnDefinitions>
+          <StackPanel Grid.Column="0" Margin="0,0,14,0">
+            <TextBlock Text="Aislamiento de acceso bloqueado · enumeración RawInput visible (INCONCLUSIVE)" FontSize="12.5" FontWeight="Bold" Foreground="#FCD34D" />
+            <TextBlock Text="{Binding StatusMessage}" FontSize="11.5" Foreground="{StaticResource TextPrimaryBrush}" TextWrapping="Wrap" Margin="0,3,0,0" />
+          </StackPanel>
+          <Button Grid.Column="1" Style="{StaticResource SecondaryButtonStyle}" Content="Iniciar diagnóstico supervisado" VerticalAlignment="Center" Command="{Binding StartSupervisedDiagnosticCommand}" Padding="14,8" />
+        </Grid>
+      </Border>
+
       <TextBlock Text="Tus mandos" Style="{StaticResource SectionTitleStyle}" Margin="0,0,0,12" />
       <ItemsControl ItemsSource="{Binding Controllers}">
         <ItemsControl.ItemsPanel>

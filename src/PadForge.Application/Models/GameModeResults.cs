@@ -13,7 +13,9 @@ public sealed record ExternalProbeResult(
     ProbeVerdict Verdict,
     string Message,
     string Scenario = "",
-    string? RawDetailsJson = null);
+    string? RawDetailsJson = null,
+    bool RawInputAccessBlocked = false,
+    bool RawInputAccessLeakDetected = false);
 
 public sealed record StopOperationResult(
     bool Succeeded,

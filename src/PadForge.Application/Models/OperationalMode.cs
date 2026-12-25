@@ -13,7 +13,8 @@ public enum OperationalMode
     EmergencyStopped = 8,
     RecoveryRequired = 9,
     Faulted = 10,
-    SupervisedDiagnosticActive = 11
+    SupervisedDiagnosticActive = 11,
+    ActivationBlockedInconclusive = 12
 }
 
 public enum OperationalTone
@@ -41,6 +42,7 @@ public sealed record OperationalStatusInfo(
             OperationalMode.IsolationApplied => new(mode, "AISLAMIENTO CONFIGURADO", "HidHide aplicado. Pendiente verificación externa y prueba física.", OperationalTone.Warning),
             OperationalMode.GameModeActive => new(mode, "MODO JUEGO ACTIVO", "Remapeo activo y aislamiento verificado.", OperationalTone.Success),
             OperationalMode.SupervisedDiagnosticActive => new(mode, "DIAGNÓSTICO SUPERVISADO", "Aislamiento de acceso OK; enumeración RawInput pendiente de verificación.", OperationalTone.Warning),
+            OperationalMode.ActivationBlockedInconclusive => new(mode, "VERIFICACIÓN INCONCLUSA", "Acceso externo bloqueado; enumeración RawInput visible. Puedes reintentar en Diagnóstico supervisado.", OperationalTone.Warning),
             OperationalMode.Stopping => new(mode, "DETENIENDO", "Neutralizando salidas y liberando dispositivos.", OperationalTone.Neutral),
             OperationalMode.EmergencyStopped => new(mode, "PARADA DE EMERGENCIA", "Remapeo detenido y salidas neutralizadas.", OperationalTone.Error),
             OperationalMode.RecoveryRequired => new(mode, "RECUPERACIÓN NECESARIA", "No se pudo restaurar completamente el estado inicial.", OperationalTone.Error),

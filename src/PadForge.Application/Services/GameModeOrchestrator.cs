@@ -36,10 +36,11 @@ public static class GameModeOrchestrator
 
         if (probe.Verdict != ProbeVerdict.Pass)
         {
-            var canRunSupervised = allowSupervisedRawInputPending
-                && probe.Verdict == ProbeVerdict.Inconclusive
-                && string.Equals(probe.Scenario, "GAME_MODE_RAWINPUT_ENUM_VISIBLE", StringComparison.OrdinalIgnoreCase);
+            var isRawInputEnumOnly = probe.Verdict == ProbeVerdict.Inconclusive
+                && string.Equals(probe.Scenario, "GAME_MODE_RAWINPUT_ENUM_VISIBLE", StringComparison.OrdinalIgnoreCase)
+                && !probe.RawInputAccessLeakDetected;
 
+            var canRunSupervised = allowSupervisedRawInputPending && isRawInputEnumOnly;
             if (canRunSupervised)
             {
                 return (
@@ -51,7 +52,9 @@ public static class GameModeOrchestrator
             }
 
             var failCleanup = await runStagedCleanupAsync(CancellationToken.None).ConfigureAwait(false);
-            var mode = failCleanup.RequiresRecovery ? OperationalMode.RecoveryRequired : OperationalMode.Faulted;
+            var mode = failCleanup.RequiresRecovery
+                ? OperationalMode.RecoveryRequired
+                : (isRawInputEnumOnly ? OperationalMode.ActivationBlockedInconclusive : OperationalMode.Faulted);
             var label = probe.Verdict switch
             {
                 ProbeVerdict.Fail => "FAIL",
@@ -59,7 +62,10 @@ public static class GameModeOrchestrator
                 ProbeVerdict.Timeout => "TIMEOUT",
                 _ => "INCONCLUSIVE"
             };
-            return (false, mode, false, false, $"Modo juego bloqueado ({label}): {probe.Message} {failCleanup.SummaryMessage}");
+            var hint = isRawInputEnumOnly
+                ? " Las capas de acceso (XInput, DirectInput8, WinMM, GameInput y HID) están bloqueadas; puedes iniciar manualmente Diagnóstico supervisado."
+                : string.Empty;
+            return (false, mode, false, false, $"Modo juego bloqueado ({label}): {probe.Message}{hint} {failCleanup.SummaryMessage}");
         }
 
         return (true, OperationalMode.GameModeActive, true, true, $"Modo juego activo para {routeText}. Aislamiento externo verificado ({probe.Message}).");

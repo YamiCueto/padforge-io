@@ -39,6 +39,7 @@ public sealed class CaptureSessionService : IDisposable
     private bool _isSupervisedDiagnosticActive;
     private bool _isExternalIsolationVerified;
     private bool _allowSupervisedDiagnosticSession;
+    private bool _lastActivationCanOfferSupervised;
     private bool _disposed;
 
     public CaptureSessionService(
@@ -88,6 +89,8 @@ public sealed class CaptureSessionService : IDisposable
     public bool IsSupervisedDiagnosticActive => Volatile.Read(ref _isSupervisedDiagnosticActive);
 
     public bool IsExternalIsolationVerified => Volatile.Read(ref _isExternalIsolationVerified);
+
+    public bool LastActivationCanOfferSupervised => Volatile.Read(ref _lastActivationCanOfferSupervised);
 
     public bool AllowSupervisedDiagnosticSession
     {
@@ -200,7 +203,7 @@ public sealed class CaptureSessionService : IDisposable
 
         IInputCaptureEventSource? eventSource = _activeMode == CaptureMode.GameInputV4 ? _gameInputSource : null;
         await _previewEngine.StartAsync(_previewCoordinator, eventSource, null, cancellationToken).ConfigureAwait(false);
-        if (!IsRealRoutingActive && CurrentOperationalMode != OperationalMode.RecoveryRequired)
+        if (!IsRealRoutingActive && CurrentOperationalMode is not (OperationalMode.RecoveryRequired or OperationalMode.ActivationBlockedInconclusive))
         {
             SetOperationalMode(OperationalMode.Preview);
         }
@@ -226,9 +229,11 @@ public sealed class CaptureSessionService : IDisposable
             SetOperationalMode(OperationalMode.Starting);
             await _previewEngine.StopAsync(neutralizeOutputs: true, cancellationToken).ConfigureAwait(false);
             await _previewSink.NeutralizeAllAsync(cancellationToken).ConfigureAwait(false);
+            Volatile.Write(ref _lastActivationCanOfferSupervised, false);
 
             lock (_gate)
             {
+                _previewCoordinator.ResetTrackedVirtualState();
                 _activeMode = mode;
                 _previewCoordinator = mode switch
                 {
@@ -238,6 +243,7 @@ public sealed class CaptureSessionService : IDisposable
                 };
             }
 
+            SetOperationalMode(OperationalMode.Preview);
             await StartPreviewEngineAsync(cancellationToken).ConfigureAwait(false);
 
             return mode switch
@@ -290,19 +296,31 @@ public sealed class CaptureSessionService : IDisposable
     public Task<(bool Success, string Message)> StartRealRoutingAsync(
         IReadOnlyList<(string PersistentKey, MappingProfile Profile)> routes,
         CancellationToken cancellationToken = default) =>
-        StartRoutingCoreAsync(routes, enableIsolation: false, cancellationToken);
+        StartRoutingCoreAsync(routes, enableIsolation: false, forceAllowSupervised: false, cancellationToken);
 
     public Task<(bool Success, string Message)> ActivateGameModeAsync(
         IReadOnlyList<(string PersistentKey, MappingProfile Profile)> routes,
         bool useHidHideIsolation,
         CancellationToken cancellationToken = default) =>
-        StartRoutingCoreAsync(routes, enableIsolation: useHidHideIsolation, cancellationToken);
+        StartRoutingCoreAsync(routes, enableIsolation: useHidHideIsolation, forceAllowSupervised: false, cancellationToken);
+
+    public Task<(bool Success, string Message)> StartSupervisedDiagnosticAsync(
+        IReadOnlyList<(string PersistentKey, MappingProfile Profile)> routes,
+        bool useHidHideIsolation,
+        CancellationToken cancellationToken = default) =>
+        StartRoutingCoreAsync(routes, enableIsolation: useHidHideIsolation, forceAllowSupervised: true, cancellationToken);
 
     private async Task<(bool Success, string Message)> StartRoutingCoreAsync(
         IReadOnlyList<(string PersistentKey, MappingProfile Profile)> routes,
         bool enableIsolation,
+        bool forceAllowSupervised,
         CancellationToken cancellationToken)
     {
+        if (_activeMode == CaptureMode.Simulated)
+        {
+            return (false, "Modo Simulado no admite enrutamiento real ni aislamiento HidHide. Cambia a captura física GameInput v4 para continuar.");
+        }
+
         if (routes.Count == 0)
         {
             return (false, "Selecciona al menos un mando físico válido para iniciar el enrutamiento.");
@@ -476,24 +494,34 @@ public sealed class CaptureSessionService : IDisposable
                 return (true, $"Enrutamiento experimental activo para {routeText}. Los mandos físicos y virtuales pueden producir entradas duplicadas.");
             }
 
+            Volatile.Write(ref _lastActivationCanOfferSupervised, false);
+            await Task.Delay(150, cancellationToken).ConfigureAwait(false);
+
             var finalized = await GameModeOrchestrator.FinalizeIsolationAsync(
                 routes.Count,
                 VerifyExternalIsolationAsync,
                 () => Volatile.Read(ref _emergencyRequested) != 0,
                 _ => RunIndependentCleanupStagesAsync(hadIsolation: true, stopRealEngine: true, isEmergency: Volatile.Read(ref _emergencyRequested) != 0),
                 cancellationToken,
-                allowSupervisedRawInputPending: Volatile.Read(ref _allowSupervisedDiagnosticSession)).ConfigureAwait(false);
+                allowSupervisedRawInputPending: forceAllowSupervised || Volatile.Read(ref _allowSupervisedDiagnosticSession)).ConfigureAwait(false);
 
             var supervised = finalized.ResultingMode == OperationalMode.SupervisedDiagnosticActive;
+            var offerSupervised = finalized.ResultingMode == OperationalMode.ActivationBlockedInconclusive;
             Volatile.Write(ref _isRealRoutingActive, finalized.Success);
             Volatile.Write(ref _isGameModeActive, finalized.IsGameModeActive);
             Volatile.Write(ref _isSupervisedDiagnosticActive, supervised);
             Volatile.Write(ref _isExternalIsolationVerified, finalized.IsExternalIsolationVerified);
+            Volatile.Write(ref _lastActivationCanOfferSupervised, offerSupervised);
             SetOperationalMode(finalized.ResultingMode);
 
             if (!finalized.Success)
             {
                 _logger.Log(StructuredLogLevel.Warning, "GameMode", "ActivationBlocked", finalized.Message, result: finalized.ResultingMode.ToString());
+                if (offerSupervised && !_disposed)
+                {
+                    await StartPreviewEngineAsync(CancellationToken.None).ConfigureAwait(false);
+                }
+
                 return (false, finalized.Message);
             }
 
@@ -660,6 +688,10 @@ public sealed class CaptureSessionService : IDisposable
             var stdout = await stdoutTask.ConfigureAwait(false);
             var stderr = await stderrTask.ConfigureAwait(false);
             var scenario = string.Empty;
+            var rawEnumCount = 0;
+            var rawOpenCount = 0;
+            var rawBlockedCount = 0;
+            var rawOtherErrCount = 0;
             try
             {
                 using var doc = JsonDocument.Parse(stdout);
@@ -667,16 +699,55 @@ public sealed class CaptureSessionService : IDisposable
                 {
                     scenario = sc.GetString() ?? string.Empty;
                 }
+
+                if (doc.RootElement.TryGetProperty("RawInputPhysicalCount", out var rc))
+                {
+                    rawEnumCount = rc.GetInt32();
+                }
+
+                if (doc.RootElement.TryGetProperty("RawInputAccessiblePhysicalCount", out var ro))
+                {
+                    rawOpenCount = ro.GetInt32();
+                }
+
+                if (doc.RootElement.TryGetProperty("RawInputBlockedPhysicalCount", out var rb))
+                {
+                    rawBlockedCount = rb.GetInt32();
+                }
+
+                if (doc.RootElement.TryGetProperty("RawInputOtherErrorCount", out var re))
+                {
+                    rawOtherErrCount = re.GetInt32();
+                }
             }
             catch
             {
             }
 
+            var rawAccessBlocked = rawEnumCount > 0 && rawOpenCount == 0 && rawBlockedCount == rawEnumCount && rawOtherErrCount == 0;
+            var rawAccessLeak = rawOpenCount > 0 || string.Equals(scenario, "GAME_MODE_RAWINPUT_ACCESS_LEAK", StringComparison.OrdinalIgnoreCase);
+
             var result = process.ExitCode switch
             {
-                0 => new ExternalProbeResult(ProbeVerdict.Pass, "PASS", scenario, stdout),
-                1 => new ExternalProbeResult(ProbeVerdict.Fail, "La sonda externa detectó visibilidad no deseada o discrepancia en XInput.", scenario, stdout),
-                _ => new ExternalProbeResult(ProbeVerdict.Inconclusive, $"La sonda externa devolvió resultado inconcluso (EXIT={process.ExitCode}, scenario={scenario}).", scenario, stdout)
+                0 => new ExternalProbeResult(ProbeVerdict.Pass, "PASS", scenario, stdout, RawInputAccessBlocked: true, RawInputAccessLeakDetected: false),
+                1 => new ExternalProbeResult(
+                    ProbeVerdict.Fail,
+                    rawAccessLeak
+                        ? $"Fuga real detectada: RawInput permitió abrir {rawOpenCount} dispositivo(s) físico(s)."
+                        : "La sonda externa detectó visibilidad no deseada o discrepancia en XInput.",
+                    scenario,
+                    stdout,
+                    RawInputAccessBlocked: false,
+                    RawInputAccessLeakDetected: rawAccessLeak),
+                _ => new ExternalProbeResult(
+                    ProbeVerdict.Inconclusive,
+                    rawAccessBlocked
+                        ? $"RawInput enumera {rawEnumCount} nodo(s) físico(s), pero el acceso está bloqueado (Win32=5, abiertos=0). EXIT={process.ExitCode}."
+                        : $"La sonda externa devolvió resultado inconcluso (EXIT={process.ExitCode}, scenario={scenario}).",
+                    scenario,
+                    stdout,
+                    RawInputAccessBlocked: rawAccessBlocked,
+                    RawInputAccessLeakDetected: rawAccessLeak)
             };
 
             _logger.Log(

@@ -121,6 +121,28 @@ internal static class Program
         var directInputCount = CountDirectInputGameControllers();
         var winMmCount = CountWinMmJoysticks();
         var rawInputPhysicalMatches = ProbeRawInputPhysicalMatches(physicalHidLinks);
+        var rawInputAccessible = 0;
+        var rawInputBlocked = 0;
+        var rawInputOtherErrors = 0;
+        var rawInputDetails = new List<RawInputAccessDetail>();
+        foreach (var rawPath in rawInputPhysicalMatches)
+        {
+            var r = ProbeReadHandle(rawPath);
+            if (r.Kind == HandleOpenKind.Opened)
+            {
+                rawInputAccessible++;
+            }
+            else if (r.Kind is HandleOpenKind.AccessDenied or HandleOpenKind.NotFound)
+            {
+                rawInputBlocked++;
+            }
+            else
+            {
+                rawInputOtherErrors++;
+            }
+
+            rawInputDetails.Add(new RawInputAccessDetail(rawPath, r.Kind.ToString(), r.Win32Error, r.Detail));
+        }
 
         var scenario = ClassifyScenario(
             connectedXInput.Length,
@@ -136,9 +158,12 @@ internal static class Program
             giPhysicalCount,
             directInputCount,
             winMmCount,
-            rawInputPhysicalMatches.Count);
+            rawInputPhysicalMatches.Count,
+            rawInputAccessible,
+            rawInputBlocked,
+            rawInputOtherErrors);
 
-        var (verdict, exitCode) = EvaluateVerdict(expectedMode, scenario, ambiguousPhysicalErrors);
+        var (verdict, exitCode) = EvaluateVerdict(expectedMode, scenario, ambiguousPhysicalErrors + rawInputOtherErrors);
 
         var report = new ProbeReport(
             DateTimeOffset.UtcNow,
@@ -152,7 +177,11 @@ internal static class Program
             directInputCount,
             winMmCount,
             rawInputPhysicalMatches.Count,
+            rawInputAccessible,
+            rawInputBlocked,
+            rawInputOtherErrors,
             rawInputPhysicalMatches,
+            rawInputDetails,
             physicalCount,
             virtualCount,
             accessiblePhysical,
@@ -166,7 +195,7 @@ internal static class Program
             connectedXInput.Select(s => s.SlotIndex).ToArray(),
             new LayerClassification(
                 $"PnP_HID_Physical={physicalCount}, PnP_HID_Virtual={virtualCount}, RawInput_Physical={rawInputPhysicalMatches.Count}",
-                $"XInput={connectedXInput.Length}, DirectInput8={directInputCount}, WinMM={winMmCount}, GameInputPhysical={giPhysicalCount}, GameInputConnected={giConnectedCount}, HidOpenPhysical={accessiblePhysical}, HidOpenVirtual={accessibleVirtual}",
+                $"XInput={connectedXInput.Length}, DirectInput8={directInputCount}, WinMM={winMmCount}, GameInputPhysical={giPhysicalCount}, GameInputConnected={giConnectedCount}, HidOpenPhysical={accessiblePhysical}, HidOpenVirtual={accessibleVirtual}, RawInputOpenPhysical={rawInputAccessible}, RawInputBlockedPhysical={rawInputBlocked}",
                 false,
                 "Ninguna pulsación física fue ejercitada durante esta ejecución automática de la sonda."),
             deviceReports);
@@ -185,6 +214,7 @@ internal static class Program
         Console.WriteLine($"DIRECTINPUT8={report.DirectInputControllerCount}");
         Console.WriteLine($"WINMM_JOY={report.WinMmJoystickCount}");
         Console.WriteLine($"RAWINPUT_PHYSICAL_VISIBLE={report.RawInputPhysicalCount}");
+        Console.WriteLine($"RAWINPUT_ACCESS=OPEN:{report.RawInputAccessiblePhysicalCount} BLOCKED:{report.RawInputBlockedPhysicalCount} OTHER_ERR:{report.RawInputOtherErrorCount} / ENUM:{report.RawInputPhysicalCount}");
         Console.WriteLine($"HID_PHYSICAL=OPEN:{report.AccessiblePhysicalCount} BLOCKED:{report.BlockedPhysicalCount} OTHER_ERR:{report.AmbiguousPhysicalErrorCount} / TOTAL:{report.PhysicalDeviceCount}");
         Console.WriteLine($"HID_VIRTUAL=OPEN:{report.AccessibleVirtualCount} / TOTAL:{report.VirtualDeviceCount}");
         Console.WriteLine($"GAMEINPUT_AVAILABLE={report.GameInputAvailable} CONNECTED={report.GameInputConnectedCount} PHYSICAL={report.GameInputPhysicalCount} VIRTUAL={report.GameInputVirtualCount}");
@@ -218,9 +248,12 @@ internal static class Program
         int giPhysicalCount,
         int directInputCount,
         int winMmCount,
-        int rawInputPhysicalCount)
+        int rawInputPhysicalCount,
+        int rawInputAccessibleCount,
+        int rawInputBlockedCount,
+        int rawInputOtherErrors)
     {
-        if (ambiguousPhysicalErrors > 0)
+        if (ambiguousPhysicalErrors > 0 || rawInputOtherErrors > 0)
         {
             return "INCONCLUSIVE_HANDLE_ERRORS";
         }
@@ -234,12 +267,17 @@ internal static class Program
             && giIsolated
             && (physicalCount == 0 || blockedPhysical == physicalCount);
 
+        if (handlesAndApisIsolated && rawInputAccessibleCount > 0)
+        {
+            return "GAME_MODE_RAWINPUT_ACCESS_LEAK";
+        }
+
         if (handlesAndApisIsolated && rawInputPhysicalCount == 0)
         {
             return "GAME_MODE";
         }
 
-        if (handlesAndApisIsolated && rawInputPhysicalCount > 0)
+        if (handlesAndApisIsolated && rawInputPhysicalCount > 0 && rawInputBlockedCount == rawInputPhysicalCount)
         {
             return "GAME_MODE_RAWINPUT_ENUM_VISIBLE";
         }
@@ -273,6 +311,11 @@ internal static class Program
 
     private static (string Verdict, int ExitCode) EvaluateVerdict(string expectedMode, string scenario, int ambiguousErrors)
     {
+        if (scenario == "GAME_MODE_RAWINPUT_ACCESS_LEAK")
+        {
+            return ("FAIL", ExitFail);
+        }
+
         if (ambiguousErrors > 0 || scenario is "INCONCLUSIVE_HANDLE_ERRORS" or "GAME_MODE_RAWINPUT_ENUM_VISIBLE")
         {
             return ("INCONCLUSIVE", ExitInconclusive);
@@ -597,6 +640,12 @@ internal static class Program
         bool EffectiveInputVerified,
         string EffectiveInputNote);
 
+    private sealed record RawInputAccessDetail(
+        string DevicePath,
+        string OpenKind,
+        int Win32Error,
+        string Detail);
+
     private sealed record ProbeReport(
         DateTimeOffset TimestampUtc,
         string ProcessPath,
@@ -609,7 +658,11 @@ internal static class Program
         int DirectInputControllerCount,
         int WinMmJoystickCount,
         int RawInputPhysicalCount,
+        int RawInputAccessiblePhysicalCount,
+        int RawInputBlockedPhysicalCount,
+        int RawInputOtherErrorCount,
         IReadOnlyList<string> RawInputPhysicalPaths,
+        IReadOnlyList<RawInputAccessDetail> RawInputDetails,
         int PhysicalDeviceCount,
         int VirtualDeviceCount,
         int AccessiblePhysicalCount,
