@@ -9,6 +9,7 @@ namespace PadForge.Application.Services;
 public sealed class RemappingCoordinator
 {
     public const int MaxNeutralizeRetries = 3;
+    public const int MaxConsecutiveSubmitFailures = 3;
 
     private static readonly double TicksToMs = 1000.0 / Stopwatch.Frequency;
 
@@ -20,14 +21,18 @@ public sealed class RemappingCoordinator
     private readonly IStructuredLogger _logger;
     private readonly Func<IReadOnlyList<string>>? _xinputTraceReader;
     private readonly Action<string, string>? _onRouteFaulted;
+    private readonly long _submitErrorLogCooldownTicks;
     private readonly ConcurrentDictionary<string, MappingProfile> _profiles = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _ownedVirtualDeviceKeys = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, GamepadState> _lastLoggedInputByKey = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _activeVirtualDeviceIds = new(StringComparer.Ordinal);
     private readonly HashSet<string> _neutralizedVirtualDeviceIds = new(StringComparer.Ordinal);
     private readonly HashSet<string> _faultedVirtualDeviceIds = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _quarantinedVirtualDeviceIds = new(StringComparer.Ordinal);
     private readonly HashSet<string> _faultedPhysicalKeys = new(StringComparer.Ordinal);
     private readonly Dictionary<string, int> _neutralizeAttempts = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _consecutiveSubmitFailures = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, long> _lastSubmitErrorLogTick = new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> _virtualGenerationById = new(StringComparer.Ordinal);
     private readonly Dictionary<string, SubmittedStateEntry> _lastSubmittedStateByVirtualId = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _processGate = new(1, 1);
@@ -42,7 +47,8 @@ public sealed class RemappingCoordinator
         EngineMetrics? metrics = null,
         IStructuredLogger? logger = null,
         Func<IReadOnlyList<string>>? xinputTraceReader = null,
-        Action<string, string>? onRouteFaulted = null)
+        Action<string, string>? onRouteFaulted = null,
+        TimeSpan? submitErrorLogCooldown = null)
     {
         _captureSource = captureSource;
         _identityResolver = identityResolver;
@@ -52,6 +58,8 @@ public sealed class RemappingCoordinator
         _logger = logger ?? NullStructuredLogger.Instance;
         _xinputTraceReader = xinputTraceReader;
         _onRouteFaulted = onRouteFaulted;
+        var cooldown = submitErrorLogCooldown ?? TimeSpan.FromSeconds(5);
+        _submitErrorLogCooldownTicks = Math.Max(0L, (long)(cooldown.TotalSeconds * Stopwatch.Frequency));
     }
 
     public IReadOnlyList<string> ActiveVirtualDeviceIds
@@ -129,6 +137,9 @@ public sealed class RemappingCoordinator
             _neutralizedVirtualDeviceIds.Remove(virtualId);
             _neutralizeAttempts.Remove(virtualId);
             _faultedVirtualDeviceIds.Remove(virtualId);
+            _quarantinedVirtualDeviceIds.Remove(virtualId);
+            _consecutiveSubmitFailures.Remove(virtualId);
+            _lastSubmitErrorLogTick.Remove(virtualId);
         }
     }
 
@@ -277,6 +288,20 @@ public sealed class RemappingCoordinator
                     _faultedPhysicalKeys.Remove(identity.PersistentKey);
                 }
 
+                if (_quarantinedVirtualDeviceIds.Contains(virtualId))
+                {
+                    snapshots.Add(new DevicePipelineSnapshot(
+                        identity,
+                        frame.State,
+                        GamepadState.Neutral,
+                        true,
+                        DeviceProcessingStatus.NeutralizeFailedRemoved,
+                        GetAssignedProfileId(identity.PersistentKey),
+                        frame.TimestampTicks,
+                        frame.Descriptor));
+                    continue;
+                }
+
                 if (_faultedVirtualDeviceIds.Contains(virtualId))
                 {
                     snapshots.Add(new DevicePipelineSnapshot(
@@ -349,6 +374,7 @@ public sealed class RemappingCoordinator
                         lock (_filterGate)
                         {
                             _lastSubmittedStateByVirtualId[virtualId] = new SubmittedStateEntry(currentVirtualGen, mapped);
+                            _consecutiveSubmitFailures.Remove(virtualId);
                         }
 
                         _metrics?.RecordEffectiveSubmit();
@@ -360,23 +386,51 @@ public sealed class RemappingCoordinator
                     }
                     catch (Exception ex)
                     {
+                        int failures;
+                        bool shouldLog;
+                        var nowTick = Stopwatch.GetTimestamp();
+                        lock (_filterGate)
+                        {
+                            _consecutiveSubmitFailures.TryGetValue(virtualId, out var prevFailures);
+                            failures = prevFailures + 1;
+                            _consecutiveSubmitFailures[virtualId] = failures;
+                            shouldLog = failures == 1
+                                || failures >= MaxConsecutiveSubmitFailures
+                                || !_lastSubmitErrorLogTick.TryGetValue(virtualId, out var lastLog)
+                                || nowTick - lastLog >= _submitErrorLogCooldownTicks;
+                            if (shouldLog)
+                            {
+                                _lastSubmitErrorLogTick[virtualId] = nowTick;
+                            }
+                        }
+
                         submitResult = $"Error:{ex.Message}";
-                        _metrics?.RecordSubmitError($"Submit '{virtualId}' failed: {ex.Message}");
-                        _logger.Log(
-                            StructuredLogLevel.Error,
-                            "Remapping",
-                            "SubmitReportFailed",
-                            $"Error enviando reporte a '{virtualId}': {ex.Message}",
-                            physicalIdentity: identity.PersistentKey,
-                            virtualIdentity: virtualId,
-                            profileId: activeProfile.ProfileId,
-                            result: submitResult);
+                        _metrics?.RecordSubmitError($"Submit '{virtualId}' attempt {failures} failed: {ex.Message}");
+                        if (shouldLog)
+                        {
+                            _logger.Log(
+                                StructuredLogLevel.Error,
+                                "Remapping",
+                                "SubmitReportFailed",
+                                $"Error enviando reporte a '{virtualId}' (consecutivo {failures}): {ex.Message}",
+                                physicalIdentity: identity.PersistentKey,
+                                virtualIdentity: virtualId,
+                                profileId: activeProfile.ProfileId,
+                                result: submitResult);
+                        }
+
+                        var failureStatus = DeviceProcessingStatus.SubmitFailed;
+                        if (failures >= MaxConsecutiveSubmitFailures)
+                        {
+                            failureStatus = await HandlePersistentSubmitFailureAsync(virtualId, cancellationToken).ConfigureAwait(false);
+                        }
+
                         snapshots.Add(new DevicePipelineSnapshot(
                             identity,
                             frame.State,
-                            mapped,
+                            failureStatus == DeviceProcessingStatus.SubmitFailed ? mapped : GamepadState.Neutral,
                             true,
-                            DeviceProcessingStatus.SubmitFailed,
+                            failureStatus,
                             activeProfile.ProfileId,
                             frame.TimestampTicks,
                             frame.Descriptor));
@@ -507,9 +561,79 @@ public sealed class RemappingCoordinator
             _activeVirtualDeviceIds.Clear();
             _neutralizedVirtualDeviceIds.Clear();
             _faultedVirtualDeviceIds.Clear();
+            _quarantinedVirtualDeviceIds.Clear();
             _neutralizeAttempts.Clear();
+            _consecutiveSubmitFailures.Clear();
+            _lastSubmitErrorLogTick.Clear();
             _faultedPhysicalKeys.Clear();
             _lastSubmittedStateByVirtualId.Clear();
+        }
+    }
+
+    private async Task<DeviceProcessingStatus> HandlePersistentSubmitFailureAsync(
+        string virtualId,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _virtualSink.NeutralizeAsync(virtualId, cancellationToken).ConfigureAwait(false);
+            _metrics?.RecordNeutralizationSucceeded();
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _metrics?.RecordNeutralizeFailure($"Pre-removal neutralize '{virtualId}' failed: {ex.Message}");
+        }
+
+        try
+        {
+            await _virtualSink.RemoveAsync(virtualId, cancellationToken).ConfigureAwait(false);
+            lock (_filterGate)
+            {
+                _activeVirtualDeviceIds.Remove(virtualId);
+                _neutralizedVirtualDeviceIds.Remove(virtualId);
+                _neutralizeAttempts.Remove(virtualId);
+                _consecutiveSubmitFailures.Remove(virtualId);
+                _lastSubmittedStateByVirtualId.Remove(virtualId);
+                _quarantinedVirtualDeviceIds.Add(virtualId);
+                _virtualGenerationById[virtualId] = GetNextVirtualGeneration(virtualId);
+            }
+
+            _metrics?.RecordVirtualRemovalAfterFailure();
+            _logger.Log(
+                StructuredLogLevel.Warning,
+                "Remapping",
+                "VirtualQuarantinedAfterSubmitFailures",
+                $"Salida virtual '{virtualId}' neutralizada/retirada y puesta en cuarentena tras {MaxConsecutiveSubmitFailures} fallos consecutivos de envío.",
+                virtualIdentity: virtualId,
+                result: "Quarantined");
+            return DeviceProcessingStatus.NeutralizeFailedRemoved;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            lock (_filterGate)
+            {
+                _faultedVirtualDeviceIds.Add(virtualId);
+            }
+
+            var detail = $"Fallo persistente de envío y no se pudo retirar '{virtualId}': {ex.Message}";
+            _metrics?.RecordNeutralizeFailure(detail);
+            _logger.Log(
+                StructuredLogLevel.Critical,
+                "Remapping",
+                "VirtualRemovalFailed",
+                detail,
+                virtualIdentity: virtualId,
+                result: "Faulted");
+            _onRouteFaulted?.Invoke(virtualId, detail);
+            return DeviceProcessingStatus.NeutralizeFaulted;
         }
     }
 

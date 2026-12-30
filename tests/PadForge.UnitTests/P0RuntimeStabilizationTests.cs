@@ -236,7 +236,7 @@ public sealed class P0RuntimeStabilizationTests
 
         Assert.True(entry.EnqueueEvent(new DeviceCaptureFrame(BasicPad1, stalePressed, true, 1, CaptureReadStatus.Valid, ConnectionGeneration: snap1.ConnectionGeneration)));
         var drained = new List<DeviceCaptureFrame>();
-        var count = registry.DrainCurrentGenerationEvents(entry, drained);
+        var count = registry.DrainCurrentGenerationEvents(entry, entry.ConnectionGeneration, drained);
         Assert.Equal(0, count);
         Assert.Empty(drained);
         Assert.Equal(GamepadState.Neutral, entry.LastState);
@@ -385,15 +385,30 @@ public sealed class P0RuntimeStabilizationTests
 
         var validPass = JsonSerializer.Serialize(new
         {
+            SchemaVersion = 2,
             Scenario = "GAME_MODE",
             Verdict = "PASS",
             ExitCode = 0,
             ExpectedRoutes = 2,
+            ExpectedMode = "game",
+            ExpectedPhysicalKeysMatched = true,
             ConnectedXInputCount = 2,
             DirectInputControllerCount = 2,
             WinMmJoystickCount = 2,
+            GameInputAvailable = true,
+            GameInputConnectedCount = 2,
+            GameInputPhysicalCount = 0,
+            GameInputVirtualCount = 2,
+            GameInputOtherCount = 0,
             PhysicalDeviceCount = 2,
             VirtualDeviceCount = 2,
+            PhysicalInterfaceCount = 2,
+            AccessiblePhysicalInterfaceCount = 0,
+            BlockedPhysicalInterfaceCount = 2,
+            NotFoundPhysicalInterfaceCount = 0,
+            AmbiguousPhysicalInterfaceErrorCount = 0,
+            VirtualInterfaceCount = 2,
+            AccessibleVirtualInterfaceCount = 2,
             AccessiblePhysicalCount = 0,
             BlockedPhysicalCount = 2,
             NotFoundPhysicalCount = 0,

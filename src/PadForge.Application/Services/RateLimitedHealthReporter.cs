@@ -6,12 +6,14 @@ public sealed class RateLimitedHealthReporter : IDisposable
 {
     private readonly TimeSpan _interval;
     private readonly TimeSpan _errorLogCooldown;
+    private readonly TimeSpan _stopTimeout;
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
     private readonly Func<string, CancellationToken, Task> _emitSnapshotAsync;
     private readonly Action<long, Exception> _onErrorRateLimited;
     private CancellationTokenSource? _sessionCts;
     private Task? _loopTask;
     private string _activeSessionTag = string.Empty;
+    private long _activeGeneration;
     private long _errorCount;
     private long _lastErrorReportTick;
     private bool _disposed;
@@ -20,7 +22,8 @@ public sealed class RateLimitedHealthReporter : IDisposable
         TimeSpan interval,
         Func<string, CancellationToken, Task> emitSnapshotAsync,
         Action<long, Exception> onErrorRateLimited,
-        TimeSpan? errorLogCooldown = null)
+        TimeSpan? errorLogCooldown = null,
+        TimeSpan? stopTimeout = null)
     {
         ArgumentNullException.ThrowIfNull(emitSnapshotAsync);
         ArgumentNullException.ThrowIfNull(onErrorRateLimited);
@@ -28,6 +31,7 @@ public sealed class RateLimitedHealthReporter : IDisposable
         _emitSnapshotAsync = emitSnapshotAsync;
         _onErrorRateLimited = onErrorRateLimited;
         _errorLogCooldown = errorLogCooldown ?? TimeSpan.FromMinutes(5);
+        _stopTimeout = stopTimeout ?? TimeSpan.FromSeconds(3);
     }
 
     public long ErrorCount => Interlocked.Read(ref _errorCount);
@@ -44,13 +48,14 @@ public sealed class RateLimitedHealthReporter : IDisposable
         {
             await StopInternalAsync().ConfigureAwait(false);
 
+            var generation = Interlocked.Increment(ref _activeGeneration);
             var cts = new CancellationTokenSource();
             _sessionCts = cts;
             Volatile.Write(ref _activeSessionTag, sessionTag);
             Interlocked.Exchange(ref _errorCount, 0);
             Interlocked.Exchange(ref _lastErrorReportTick, 0);
             var token = cts.Token;
-            _loopTask = Task.Run(() => RunAsync(sessionTag, token), CancellationToken.None);
+            _loopTask = Task.Run(() => RunAsync(generation, sessionTag, token), CancellationToken.None);
         }
         finally
         {
@@ -73,6 +78,7 @@ public sealed class RateLimitedHealthReporter : IDisposable
 
     private async Task StopInternalAsync()
     {
+        Interlocked.Increment(ref _activeGeneration);
         var cts = _sessionCts;
         var task = _loopTask;
         _sessionCts = null;
@@ -94,7 +100,7 @@ public sealed class RateLimitedHealthReporter : IDisposable
         {
             try
             {
-                await task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+                await task.WaitAsync(_stopTimeout).ConfigureAwait(false);
             }
             catch (TimeoutException)
             {
@@ -107,14 +113,14 @@ public sealed class RateLimitedHealthReporter : IDisposable
         cts?.Dispose();
     }
 
-    private async Task RunAsync(string sessionTag, CancellationToken cancellationToken)
+    private async Task RunAsync(long generation, string sessionTag, CancellationToken cancellationToken)
     {
         using var timer = new PeriodicTimer(_interval);
         try
         {
             while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
             {
-                if (cancellationToken.IsCancellationRequested)
+                if (cancellationToken.IsCancellationRequested || Volatile.Read(ref _activeGeneration) != generation)
                 {
                     break;
                 }
@@ -129,6 +135,11 @@ public sealed class RateLimitedHealthReporter : IDisposable
                 }
                 catch (Exception ex)
                 {
+                    if (Volatile.Read(ref _activeGeneration) != generation || cancellationToken.IsCancellationRequested)
+                    {
+                        break;
+                    }
+
                     var count = Interlocked.Increment(ref _errorCount);
                     var now = Stopwatch.GetTimestamp();
                     var last = Interlocked.Read(ref _lastErrorReportTick);

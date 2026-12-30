@@ -7,6 +7,35 @@ using PadForge.Domain;
 
 namespace PadForge.Infrastructure.Windows;
 
+public interface IGameInputNativeBackend
+{
+    bool IsSupported { get; }
+
+    int Initialize(out IntPtr gameInput);
+
+    void SetFocusPolicy(IntPtr gameInput);
+
+    int RegisterDeviceCallback(IntPtr gameInput, uint kindMask, IntPtr callbackPtr, out ulong token);
+
+    int RegisterReadingCallback(IntPtr gameInput, uint kindMask, IntPtr callbackPtr, out ulong token);
+
+    void UnregisterCallback(IntPtr gameInput, ulong token);
+
+    void AddRef(IntPtr comObject);
+
+    void Release(IntPtr comObject);
+
+    int GetCurrentReading(IntPtr gameInput, uint kindMask, IntPtr devicePtr, out IntPtr reading);
+
+    bool TryReadGamepadState(IntPtr reading, out GamepadState state, out ulong timestamp);
+
+    IntPtr GetReadingDevice(IntPtr reading);
+
+    DeviceDescriptor BuildBasicDescriptor(IntPtr device, out int deviceFamily);
+
+    string ReadDevicePnpPath(IntPtr device);
+}
+
 public sealed unsafe class GameInputV4PhysicalCaptureSource : IInputCaptureSource, IInputCaptureEventSource, IDisposable
 {
     private const uint GameInputKindController = 0x0000000E;
@@ -23,28 +52,33 @@ public sealed unsafe class GameInputV4PhysicalCaptureSource : IInputCaptureSourc
     private static readonly Guid IidIGameInputV4 = new("F2DAAE4C-4D21-4250-8953-4F791E6279AB");
 
     private readonly Win32PnPDeviceEnumerator _pnpEnumerator;
+    private readonly IGameInputNativeBackend _backend;
     private readonly GameInputDeviceRegistry _registry;
-    private readonly object _initGate = new();
     private DeviceCallbackDelegate? _deviceCallback;
     private ReadingCallbackDelegate? _readingCallback;
-    private bool _initialized;
+    private int _isRuntimeAvailable;
+    private int _isReadingCallbackActive;
+    private int _lastInitializeHResult;
 
-    public GameInputV4PhysicalCaptureSource(Win32PnPDeviceEnumerator pnpEnumerator)
+    public GameInputV4PhysicalCaptureSource(
+        Win32PnPDeviceEnumerator pnpEnumerator,
+        IGameInputNativeBackend? nativeBackend = null)
     {
         _pnpEnumerator = pnpEnumerator;
+        _backend = nativeBackend ?? new WindowsGameInputNativeBackend();
         _registry = new GameInputDeviceRegistry(
-            AddRefCom,
-            ReleaseCom,
+            _backend.AddRef,
+            _backend.Release,
             (instanceId, pnpPath) => _pnpEnumerator.BuildDescriptor(instanceId, pnpPath));
     }
 
     public event Action? FrameAvailable;
 
-    public bool IsRuntimeAvailable { get; private set; }
+    public bool IsRuntimeAvailable => Volatile.Read(ref _isRuntimeAvailable) != 0;
 
-    public bool IsReadingCallbackActive { get; private set; }
+    public bool IsReadingCallbackActive => Volatile.Read(ref _isReadingCallbackActive) != 0;
 
-    public int LastInitializeHResult { get; private set; }
+    public int LastInitializeHResult => Volatile.Read(ref _lastInitializeHResult);
 
     public int DisconnectCount => _registry.DisconnectCount;
 
@@ -58,83 +92,95 @@ public sealed unsafe class GameInputV4PhysicalCaptureSource : IInputCaptureSourc
 
     public CaptureTimingMetrics GetDeviceMetrics(string instanceId) => _registry.GetDeviceMetrics(instanceId);
 
+    public IReadOnlyList<DeviceDescriptor> GetConnectedDescriptorsSnapshot() =>
+        _registry.GetConnectedDescriptorsSnapshot();
+
     public void EnsureInitialized()
     {
-        if (_initialized || _registry.IsDisposed || !OperatingSystem.IsWindows())
+        if (!_backend.IsSupported || !_registry.TryBeginInitialize())
         {
             return;
         }
 
-        lock (_initGate)
+        var gi = IntPtr.Zero;
+        ulong deviceToken = 0;
+        ulong readingToken = 0;
+        var committed = false;
+
+        try
         {
-            if (_initialized || _registry.IsDisposed)
+            var hr = _backend.Initialize(out gi);
+            Volatile.Write(ref _lastInitializeHResult, hr);
+            if (hr != 0 || gi == IntPtr.Zero)
             {
+                Volatile.Write(ref _isRuntimeAvailable, 0);
                 return;
             }
 
-            _initialized = true;
+            _backend.SetFocusPolicy(gi);
 
-            try
+            _deviceCallback = OnDeviceEvent;
+            var deviceCbPtr = Marshal.GetFunctionPointerForDelegate(_deviceCallback);
+            hr = _backend.RegisterDeviceCallback(gi, GameInputKindMask, deviceCbPtr, out deviceToken);
+            if (hr != 0)
             {
-                var riid = IidIGameInputV4;
-                var hr = GameInputInitialize(ref riid, out var gi);
-                LastInitializeHResult = hr;
-                if (hr != 0 || gi == IntPtr.Zero)
-                {
-                    IsRuntimeAvailable = false;
-                    return;
-                }
-
-                var vtbl = *(void***)gi;
-                ((delegate* unmanaged[Stdcall]<IntPtr, byte, void>)vtbl[13])(gi, 1);
-
-                _deviceCallback = OnDeviceEvent;
-                var deviceCbPtr = Marshal.GetFunctionPointerForDelegate(_deviceCallback);
-                ulong deviceToken = 0;
-                hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, IntPtr, IntPtr, ulong*, int>)vtbl[8])(
-                    gi,
-                    IntPtr.Zero,
-                    GameInputKindMask,
-                    IntPtr.Zero,
-                    deviceCbPtr,
-                    &deviceToken);
-
-                if (hr != 0)
-                {
-                    LastInitializeHResult = hr;
-                    IsRuntimeAvailable = false;
-                    ReleaseCom(gi);
-                    return;
-                }
-
-                ulong readingToken = 0;
-                _readingCallback = OnReadingEvent;
-                var readingCbPtr = Marshal.GetFunctionPointerForDelegate(_readingCallback);
-                var readHr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, IntPtr, IntPtr, ulong*, int>)vtbl[7])(
-                    gi,
-                    IntPtr.Zero,
-                    GameInputKindGamepad,
-                    IntPtr.Zero,
-                    readingCbPtr,
-                    &readingToken);
-
-                if (readHr == 0)
-                {
-                    IsReadingCallbackActive = true;
-                }
-
-                _registry.SetRuntimeHandles(gi, deviceToken, readHr == 0 ? readingToken : 0);
-                IsRuntimeAvailable = true;
+                Volatile.Write(ref _lastInitializeHResult, hr);
+                Volatile.Write(ref _isRuntimeAvailable, 0);
+                return;
             }
-            catch (DllNotFoundException)
+
+            _readingCallback = OnReadingEvent;
+            var readingCbPtr = Marshal.GetFunctionPointerForDelegate(_readingCallback);
+            var readHr = _backend.RegisterReadingCallback(gi, GameInputKindGamepad, readingCbPtr, out readingToken);
+            if (readHr != 0)
             {
-                IsRuntimeAvailable = false;
-                LastInitializeHResult = unchecked((int)0x8007007E);
+                readingToken = 0;
             }
-            catch (EntryPointNotFoundException)
+
+            committed = _registry.TryCommitInitialization(gi, deviceToken, readingToken);
+            if (committed)
             {
-                IsRuntimeAvailable = false;
-                LastInitializeHResult = unchecked((int)0x8007007F);
+                Volatile.Write(ref _isReadingCallbackActive, readingToken != 0 ? 1 : 0);
+                Volatile.Write(ref _isRuntimeAvailable, 1);
+            }
+            else
+            {
+                Volatile.Write(ref _isReadingCallbackActive, 0);
+                Volatile.Write(ref _isRuntimeAvailable, 0);
+            }
+        }
+        catch (DllNotFoundException)
+        {
+            Volatile.Write(ref _isRuntimeAvailable, 0);
+            Volatile.Write(ref _lastInitializeHResult, unchecked((int)0x8007007E));
+        }
+        catch (EntryPointNotFoundException)
+        {
+            Volatile.Write(ref _isRuntimeAvailable, 0);
+            Volatile.Write(ref _lastInitializeHResult, unchecked((int)0x8007007F));
+        }
+        finally
+        {
+            if (!committed)
+            {
+                if (gi != IntPtr.Zero)
+                {
+                    if (readingToken != 0)
+                    {
+                        _backend.UnregisterCallback(gi, readingToken);
+                    }
+
+                    if (deviceToken != 0)
+                    {
+                        _backend.UnregisterCallback(gi, deviceToken);
+                    }
+
+                    _backend.Release(gi);
+                }
+
+                _readingCallback = null;
+                _deviceCallback = null;
+                _registry.CompleteAbortedInitialization();
             }
         }
     }
@@ -162,7 +208,6 @@ public sealed unsafe class GameInputV4PhysicalCaptureSource : IInputCaptureSourc
             var now = Stopwatch.GetTimestamp();
             var entries = _registry.GetEntriesSnapshot();
             var frames = new List<DeviceCaptureFrame>(entries.Count);
-            var giVtbl = *(void***)gameInput;
 
             foreach (var tracked in entries)
             {
@@ -176,37 +221,19 @@ public sealed unsafe class GameInputV4PhysicalCaptureSource : IInputCaptureSourc
                 {
                     _registry.EnsurePnPEnriched(tracked, ref snapshot);
 
-                    var drainedCount = _registry.DrainCurrentGenerationEvents(tracked, frames);
+                    var drainedCount = _registry.DrainCurrentGenerationEvents(tracked, snapshot.ConnectionGeneration, frames);
                     if (drainedCount > 0)
                     {
                         continue;
                     }
 
-                    IntPtr reading = IntPtr.Zero;
-                    var hr = ((delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, IntPtr*, int>)giVtbl[4])(
-                        gameInput,
-                        GameInputKindGamepad,
-                        snapshot.DevicePtr,
-                        &reading);
-
+                    var hr = _backend.GetCurrentReading(gameInput, GameInputKindGamepad, snapshot.DevicePtr, out var reading);
                     if (hr == 0 && reading != IntPtr.Zero)
                     {
                         try
                         {
-                            var rv = *(void***)reading;
-                            GameInputGamepadState gs = default;
-                            if (((delegate* unmanaged[Stdcall]<IntPtr, GameInputGamepadState*, byte>)rv[18])(reading, &gs) != 0)
+                            if (_backend.TryReadGamepadState(reading, out var mapped, out var ts))
                             {
-                                var ts = ((delegate* unmanaged[Stdcall]<IntPtr, ulong>)rv[4])(reading);
-                                var mapped = GameInputStateMapper.ToGamepadState(
-                                    gs.Buttons,
-                                    gs.LeftTrigger,
-                                    gs.RightTrigger,
-                                    gs.LeftThumbstickX,
-                                    gs.LeftThumbstickY,
-                                    gs.RightThumbstickX,
-                                    gs.RightThumbstickY);
-
                                 if (_registry.TryCommitReading(tracked, snapshot.ConnectionGeneration, ts, now, mapped, out var frame))
                                 {
                                     frames.Add(frame);
@@ -224,7 +251,7 @@ public sealed unsafe class GameInputV4PhysicalCaptureSource : IInputCaptureSourc
                         }
                         finally
                         {
-                            ReleaseCom(reading);
+                            _backend.Release(reading);
                         }
                     }
 
@@ -263,13 +290,13 @@ public sealed unsafe class GameInputV4PhysicalCaptureSource : IInputCaptureSourc
         }
         finally
         {
-            ReleaseCom(gameInput);
+            _backend.Release(gameInput);
         }
     }
 
     private void OnReadingEvent(ulong token, IntPtr context, IntPtr reading)
     {
-        if (_registry.IsDisposed || reading == IntPtr.Zero || !OperatingSystem.IsWindows())
+        if (_registry.IsDisposed || reading == IntPtr.Zero || !_backend.IsSupported)
         {
             return;
         }
@@ -277,30 +304,18 @@ public sealed unsafe class GameInputV4PhysicalCaptureSource : IInputCaptureSourc
         IntPtr device = IntPtr.Zero;
         try
         {
-            var rv = *(void***)reading;
-            ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, void>)rv[5])(reading, &device);
+            device = _backend.GetReadingDevice(reading);
             if (device == IntPtr.Zero)
             {
                 return;
             }
 
-            GameInputGamepadState gs = default;
-            if (((delegate* unmanaged[Stdcall]<IntPtr, GameInputGamepadState*, byte>)rv[18])(reading, &gs) == 0)
+            if (!_backend.TryReadGamepadState(reading, out var mapped, out var ts))
             {
                 return;
             }
 
             var now = Stopwatch.GetTimestamp();
-            var ts = ((delegate* unmanaged[Stdcall]<IntPtr, ulong>)rv[4])(reading);
-            var mapped = GameInputStateMapper.ToGamepadState(
-                gs.Buttons,
-                gs.LeftTrigger,
-                gs.RightTrigger,
-                gs.LeftThumbstickX,
-                gs.LeftThumbstickY,
-                gs.RightThumbstickX,
-                gs.RightThumbstickY);
-
             if (_registry.TryEnqueueReadingFromCallback(device, ts, now, mapped))
             {
                 FrameAvailable?.Invoke();
@@ -310,21 +325,21 @@ public sealed unsafe class GameInputV4PhysicalCaptureSource : IInputCaptureSourc
         {
             if (device != IntPtr.Zero)
             {
-                ReleaseCom(device);
+                _backend.Release(device);
             }
         }
     }
 
     private void OnDeviceEvent(ulong token, IntPtr context, int deviceEvent, IntPtr device)
     {
-        if (_registry.IsDisposed || device == IntPtr.Zero || !OperatingSystem.IsWindows())
+        if (_registry.IsDisposed || device == IntPtr.Zero || !_backend.IsSupported)
         {
             return;
         }
 
         if (deviceEvent == GameInputDeviceEventDisconnected)
         {
-            var pnpPath = ReadDevicePnpPath(device);
+            var pnpPath = _backend.ReadDevicePnpPath(device);
             var fallbackId = string.IsNullOrWhiteSpace(pnpPath) ? null : GameInputStateMapper.ExtractInstanceIdFromPnpPath(pnpPath);
             if (_registry.OnDeviceDisconnected(device, fallbackId))
             {
@@ -336,7 +351,7 @@ public sealed unsafe class GameInputV4PhysicalCaptureSource : IInputCaptureSourc
 
         if (deviceEvent == GameInputDeviceEventConnected)
         {
-            var basicDescriptor = BuildBasicDescriptorFromDevice(device, out var family);
+            var basicDescriptor = _backend.BuildBasicDescriptor(device, out var family);
             var isVirtual = family == GameInputFamilyVirtual;
             if (isVirtual)
             {
@@ -354,85 +369,182 @@ public sealed unsafe class GameInputV4PhysicalCaptureSource : IInputCaptureSourc
         }
     }
 
-    private static string ReadDevicePnpPath(IntPtr device)
-    {
-        var dv = *(void***)device;
-        return ReadUtf8String(dv[19], device, 512);
-    }
-
-    private static DeviceDescriptor BuildBasicDescriptorFromDevice(IntPtr device, out int deviceFamily)
-    {
-        var dv = *(void***)device;
-        var vid = ((delegate* unmanaged[Stdcall]<IntPtr, ushort>)dv[3])(device).ToString("X4");
-        var pid = ((delegate* unmanaged[Stdcall]<IntPtr, ushort>)dv[4])(device).ToString("X4");
-        deviceFamily = ((delegate* unmanaged[Stdcall]<IntPtr, int>)dv[11])(device);
-
-        Guid containerGuid = default;
-        ((delegate* unmanaged[Stdcall]<IntPtr, Guid*, void>)dv[17])(device, &containerGuid);
-
-        var displayName = ReadUtf8String(dv[18], device, 256);
-        var pnpPath = ReadUtf8String(dv[19], device, 512);
-        var instanceId = GameInputStateMapper.ExtractInstanceIdFromPnpPath(pnpPath);
-
-        uint xinputIndex = 0;
-        var hasXinput = ((delegate* unmanaged[Stdcall]<IntPtr, uint*, byte>)dv[20])(device, &xinputIndex) != 0;
-
-        return new DeviceDescriptor(
-            instanceId,
-            string.Empty,
-            string.Empty,
-            string.Empty,
-            string.Empty,
-            vid,
-            pid,
-            string.Empty,
-            displayName,
-            hasXinput ? (int)xinputIndex : null,
-            containerGuid.ToString("B").ToUpperInvariant(),
-            [],
-            pnpPath);
-    }
-
-    private static string ReadUtf8String(void* fnPtr, IntPtr device, int capacity)
-    {
-        var buffer = new byte[capacity];
-        uint written;
-        fixed (byte* ptr = buffer)
-        {
-            written = ((delegate* unmanaged[Stdcall]<IntPtr, uint, byte*, uint>)fnPtr)(device, (uint)capacity, ptr);
-        }
-
-        if (written == 0)
-        {
-            return string.Empty;
-        }
-
-        return Encoding.UTF8.GetString(buffer, 0, (int)Math.Min(written, (uint)buffer.Length)).TrimEnd('\0');
-    }
-
-    private static void AddRefCom(IntPtr obj)
-    {
-        var vtbl = *(void***)obj;
-        ((delegate* unmanaged[Stdcall]<IntPtr, uint>)vtbl[1])(obj);
-    }
-
-    private static void ReleaseCom(IntPtr obj)
-    {
-        var vtbl = *(void***)obj;
-        ((delegate* unmanaged[Stdcall]<IntPtr, uint>)vtbl[2])(obj);
-    }
-
     public void Dispose()
     {
-        _registry.DisposePhased((gi, token) =>
-        {
-            var vtbl = *(void***)gi;
-            ((delegate* unmanaged[Stdcall]<IntPtr, ulong, byte>)vtbl[9])(gi, token);
-        });
+        _registry.DisposePhased(
+            _backend.UnregisterCallback,
+            () =>
+            {
+                Volatile.Write(ref _isReadingCallbackActive, 0);
+                Volatile.Write(ref _isRuntimeAvailable, 0);
+                _readingCallback = null;
+                _deviceCallback = null;
+            });
+    }
 
-        IsReadingCallbackActive = false;
-        _readingCallback = null;
-        _deviceCallback = null;
+    private sealed unsafe class WindowsGameInputNativeBackend : IGameInputNativeBackend
+    {
+        public bool IsSupported => OperatingSystem.IsWindows();
+
+        public int Initialize(out IntPtr gameInput)
+        {
+            var riid = IidIGameInputV4;
+            return GameInputInitialize(ref riid, out gameInput);
+        }
+
+        public void SetFocusPolicy(IntPtr gameInput)
+        {
+            var vtbl = *(void***)gameInput;
+            ((delegate* unmanaged[Stdcall]<IntPtr, byte, void>)vtbl[13])(gameInput, 1);
+        }
+
+        public int RegisterDeviceCallback(IntPtr gameInput, uint kindMask, IntPtr callbackPtr, out ulong token)
+        {
+            var vtbl = *(void***)gameInput;
+            ulong localToken = 0;
+            var hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, IntPtr, IntPtr, ulong*, int>)vtbl[8])(
+                gameInput,
+                IntPtr.Zero,
+                kindMask,
+                IntPtr.Zero,
+                callbackPtr,
+                &localToken);
+            token = localToken;
+            return hr;
+        }
+
+        public int RegisterReadingCallback(IntPtr gameInput, uint kindMask, IntPtr callbackPtr, out ulong token)
+        {
+            var vtbl = *(void***)gameInput;
+            ulong localToken = 0;
+            var hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, IntPtr, IntPtr, ulong*, int>)vtbl[7])(
+                gameInput,
+                IntPtr.Zero,
+                kindMask,
+                IntPtr.Zero,
+                callbackPtr,
+                &localToken);
+            token = localToken;
+            return hr;
+        }
+
+        public void UnregisterCallback(IntPtr gameInput, ulong token)
+        {
+            var vtbl = *(void***)gameInput;
+            ((delegate* unmanaged[Stdcall]<IntPtr, ulong, byte>)vtbl[9])(gameInput, token);
+        }
+
+        public void AddRef(IntPtr comObject)
+        {
+            var vtbl = *(void***)comObject;
+            ((delegate* unmanaged[Stdcall]<IntPtr, uint>)vtbl[1])(comObject);
+        }
+
+        public void Release(IntPtr comObject)
+        {
+            var vtbl = *(void***)comObject;
+            ((delegate* unmanaged[Stdcall]<IntPtr, uint>)vtbl[2])(comObject);
+        }
+
+        public int GetCurrentReading(IntPtr gameInput, uint kindMask, IntPtr devicePtr, out IntPtr reading)
+        {
+            var vtbl = *(void***)gameInput;
+            IntPtr localReading = IntPtr.Zero;
+            var hr = ((delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, IntPtr*, int>)vtbl[4])(
+                gameInput,
+                kindMask,
+                devicePtr,
+                &localReading);
+            reading = localReading;
+            return hr;
+        }
+
+        public bool TryReadGamepadState(IntPtr reading, out GamepadState state, out ulong timestamp)
+        {
+            var rv = *(void***)reading;
+            GameInputGamepadState gs = default;
+            if (((delegate* unmanaged[Stdcall]<IntPtr, GameInputGamepadState*, byte>)rv[18])(reading, &gs) == 0)
+            {
+                state = GamepadState.Neutral;
+                timestamp = 0;
+                return false;
+            }
+
+            timestamp = ((delegate* unmanaged[Stdcall]<IntPtr, ulong>)rv[4])(reading);
+            state = GameInputStateMapper.ToGamepadState(
+                gs.Buttons,
+                gs.LeftTrigger,
+                gs.RightTrigger,
+                gs.LeftThumbstickX,
+                gs.LeftThumbstickY,
+                gs.RightThumbstickX,
+                gs.RightThumbstickY);
+            return true;
+        }
+
+        public IntPtr GetReadingDevice(IntPtr reading)
+        {
+            var rv = *(void***)reading;
+            IntPtr device = IntPtr.Zero;
+            ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, void>)rv[5])(reading, &device);
+            return device;
+        }
+
+        public DeviceDescriptor BuildBasicDescriptor(IntPtr device, out int deviceFamily)
+        {
+            var dv = *(void***)device;
+            var vid = ((delegate* unmanaged[Stdcall]<IntPtr, ushort>)dv[3])(device).ToString("X4");
+            var pid = ((delegate* unmanaged[Stdcall]<IntPtr, ushort>)dv[4])(device).ToString("X4");
+            deviceFamily = ((delegate* unmanaged[Stdcall]<IntPtr, int>)dv[11])(device);
+
+            Guid containerGuid = default;
+            ((delegate* unmanaged[Stdcall]<IntPtr, Guid*, void>)dv[17])(device, &containerGuid);
+
+            var displayName = ReadUtf8String(dv[18], device, 256);
+            var pnpPath = ReadUtf8String(dv[19], device, 512);
+            var instanceId = GameInputStateMapper.ExtractInstanceIdFromPnpPath(pnpPath);
+
+            uint xinputIndex = 0;
+            var hasXinput = ((delegate* unmanaged[Stdcall]<IntPtr, uint*, byte>)dv[20])(device, &xinputIndex) != 0;
+
+            return new DeviceDescriptor(
+                instanceId,
+                string.Empty,
+                string.Empty,
+                string.Empty,
+                string.Empty,
+                vid,
+                pid,
+                string.Empty,
+                displayName,
+                hasXinput ? (int)xinputIndex : null,
+                containerGuid.ToString("B").ToUpperInvariant(),
+                [],
+                pnpPath);
+        }
+
+        public string ReadDevicePnpPath(IntPtr device)
+        {
+            var dv = *(void***)device;
+            return ReadUtf8String(dv[19], device, 512);
+        }
+
+        private static string ReadUtf8String(void* fnPtr, IntPtr device, int capacity)
+        {
+            var buffer = new byte[capacity];
+            uint written;
+            fixed (byte* ptr = buffer)
+            {
+                written = ((delegate* unmanaged[Stdcall]<IntPtr, uint, byte*, uint>)fnPtr)(device, (uint)capacity, ptr);
+            }
+
+            if (written == 0)
+            {
+                return string.Empty;
+            }
+
+            return Encoding.UTF8.GetString(buffer, 0, (int)Math.Min(written, (uint)buffer.Length)).TrimEnd('\0');
+        }
     }
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]

@@ -854,7 +854,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     public bool IsNotAnyRealRoutingActive => !IsAnyRealRoutingActive;
 
-    public bool CanActivateGameMode => !IsAnyRealRoutingActive && !HasPendingRecovery;
+    public bool CanActivateGameMode =>
+        !IsAnyRealRoutingActive
+        && !HasPendingRecovery
+        && CurrentOperationalMode != OperationalMode.RecoveryRequired
+        && _session.ResidualVirtualDeviceIds.Count == 0;
 
     public bool IsNotGameModeActive => !_session.IsGameModeActive;
 

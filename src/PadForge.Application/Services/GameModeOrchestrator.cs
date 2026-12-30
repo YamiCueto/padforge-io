@@ -40,7 +40,8 @@ public static class GameModeOrchestrator
             var isRawInputEnumOnly = probe.Verdict == ProbeVerdict.Inconclusive
                 && string.Equals(probe.Scenario, "GAME_MODE_RAWINPUT_ENUM_VISIBLE", StringComparison.OrdinalIgnoreCase)
                 && !probe.RawInputAccessLeakDetected
-                && probe.RawInputAccessBlocked;
+                && probe.RawInputAccessBlocked
+                && probe.AllNonRawLayersIsolated;
 
             var canRunSupervised = allowSupervisedRawInputPending && isRawInputEnumOnly;
             if (canRunSupervised)
@@ -132,12 +133,14 @@ public static class GameModeOrchestrator
             if (remainingVirtuals > 0)
             {
                 removeOk = false;
+                requiresRecovery = true;
                 errors.Add($"Virtuales residuales: {remainingVirtuals}");
             }
         }
         catch (Exception ex)
         {
             removeOk = false;
+            requiresRecovery = true;
             remainingVirtuals = -1;
             errors.Add($"Eliminación de virtuales: {ex.Message}");
         }
@@ -206,9 +209,13 @@ public static class GameModeOrchestrator
                 : "falló eliminación de virtuales");
         }
 
-        if (!hidHideOk || requiresRecovery)
+        if (!hidHideOk)
         {
             parts.Add("recuperación manual de HidHide requerida");
+        }
+        else if (requiresRecovery)
+        {
+            parts.Add("recuperación manual requerida");
         }
 
         var detail = errors.Count > 0 ? $" Detalle: {string.Join(" | ", errors)}" : string.Empty;

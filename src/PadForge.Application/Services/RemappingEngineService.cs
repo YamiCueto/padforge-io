@@ -152,7 +152,11 @@ public sealed class RemappingEngineService : IDisposable
         {
             try
             {
-                await task.ConfigureAwait(false);
+                await task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                _metrics.RecordError("Engine loop did not terminate within 3 s stop timeout.");
             }
             catch (OperationCanceledException)
             {

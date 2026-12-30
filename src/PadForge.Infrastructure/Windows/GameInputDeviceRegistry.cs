@@ -15,10 +15,14 @@ public sealed class GameInputDeviceRegistry
     private readonly Action<IntPtr> _release;
     private readonly Func<string, string, DeviceDescriptor?>? _pnpEnricher;
     private readonly long _errorExpiryTicks;
+    private readonly long _readingNotFoundExpiryTicks;
     private readonly ConcurrentDictionary<string, TrackedEntry> _devices = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<IntPtr, TrackedEntry> _devicesByPtr = new();
     private readonly object _lifecycleGate = new();
+    private readonly ManualResetEventSlim _initCompleted = new(true);
+    private readonly ManualResetEventSlim _disposeCompleted = new(false);
     private readonly CaptureMetricsTracker _changeMetrics = new();
+    private LifecycleState _lifecycleState = LifecycleState.Uninitialized;
     private int _disposed;
     private int _disconnectCount;
     private int _reconnectCount;
@@ -32,13 +36,16 @@ public sealed class GameInputDeviceRegistry
         Action<IntPtr> addRef,
         Action<IntPtr> release,
         Func<string, string, DeviceDescriptor?>? pnpEnricher = null,
-        TimeSpan? errorExpiryDuration = null)
+        TimeSpan? errorExpiryDuration = null,
+        TimeSpan? readingNotFoundExpiryDuration = null)
     {
         _addRef = addRef;
         _release = release;
         _pnpEnricher = pnpEnricher;
         var expiry = errorExpiryDuration ?? TimeSpan.FromMilliseconds(250);
         _errorExpiryTicks = Math.Max(1L, (long)(expiry.TotalSeconds * Stopwatch.Frequency));
+        var notFoundExpiry = readingNotFoundExpiryDuration ?? TimeSpan.FromMilliseconds(500);
+        _readingNotFoundExpiryTicks = Math.Max(1L, (long)(notFoundExpiry.TotalSeconds * Stopwatch.Frequency));
     }
 
     public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
@@ -60,11 +67,74 @@ public sealed class GameInputDeviceRegistry
 
     public IReadOnlyList<TrackedEntry> GetEntriesSnapshot() => _devices.Values.ToArray();
 
+    public IReadOnlyList<DeviceDescriptor> GetConnectedDescriptorsSnapshot()
+    {
+        var result = new List<DeviceDescriptor>();
+        foreach (var entry in _devices.Values)
+        {
+            lock (entry.StateGate)
+            {
+                if (entry.IsConnected)
+                {
+                    result.Add(entry.Descriptor);
+                }
+            }
+        }
+
+        return result;
+    }
+
+    public bool TryBeginInitialize()
+    {
+        lock (_lifecycleGate)
+        {
+            if (_lifecycleState != LifecycleState.Uninitialized)
+            {
+                return false;
+            }
+
+            _lifecycleState = LifecycleState.Initializing;
+            _initCompleted.Reset();
+            return true;
+        }
+    }
+
+    public bool TryCommitInitialization(IntPtr gameInput, ulong deviceToken, ulong readingToken)
+    {
+        lock (_lifecycleGate)
+        {
+            if (_lifecycleState != LifecycleState.Initializing)
+            {
+                return false;
+            }
+
+            _gameInput = gameInput;
+            _deviceCallbackToken = deviceToken;
+            _readingCallbackToken = readingToken;
+            _lifecycleState = LifecycleState.Initialized;
+            _initCompleted.Set();
+            return true;
+        }
+    }
+
+    public void CompleteAbortedInitialization()
+    {
+        lock (_lifecycleGate)
+        {
+            if (_lifecycleState == LifecycleState.Initializing)
+            {
+                _lifecycleState = LifecycleState.Uninitialized;
+            }
+
+            _initCompleted.Set();
+        }
+    }
+
     public void SetRuntimeHandles(IntPtr gameInput, ulong deviceToken, ulong readingToken)
     {
         lock (_lifecycleGate)
         {
-            if (_disposed != 0)
+            if (_lifecycleState is LifecycleState.Disposing or LifecycleState.Disposed)
             {
                 return;
             }
@@ -72,6 +142,8 @@ public sealed class GameInputDeviceRegistry
             _gameInput = gameInput;
             _deviceCallbackToken = deviceToken;
             _readingCallbackToken = readingToken;
+            _lifecycleState = LifecycleState.Initialized;
+            _initCompleted.Set();
         }
     }
 
@@ -110,19 +182,19 @@ public sealed class GameInputDeviceRegistry
             _addRef(devicePtr);
             if (_devices.TryGetValue(key, out var existing))
             {
-                var oldPtr = existing.DevicePtr;
-                if (oldPtr != IntPtr.Zero && oldPtr != devicePtr)
-                {
-                    _devicesByPtr.TryRemove(oldPtr, out _);
-                    pointerToRelease = oldPtr;
-                }
-                else if (oldPtr == devicePtr)
-                {
-                    pointerToRelease = devicePtr;
-                }
-
                 lock (existing.StateGate)
                 {
+                    var oldPtr = existing.DevicePtr;
+                    if (oldPtr != IntPtr.Zero && oldPtr != devicePtr)
+                    {
+                        _devicesByPtr.TryRemove(oldPtr, out _);
+                        pointerToRelease = oldPtr;
+                    }
+                    else if (oldPtr == devicePtr)
+                    {
+                        pointerToRelease = devicePtr;
+                    }
+
                     existing.DevicePtr = devicePtr;
                     existing.Descriptor = basicDescriptor;
                     existing.IsConnected = true;
@@ -130,11 +202,12 @@ public sealed class GameInputDeviceRegistry
                     existing.LastReadingTimestamp = 0;
                     existing.ConsecutiveErrors = 0;
                     existing.ConsecutiveErrorSinceTick = 0;
+                    existing.ReadingNotFoundSinceTick = 0;
                     existing.LastState = GamepadState.Neutral;
                     existing.NeedsPnPEnrichment = needsPnP;
+                    existing.ClearQueue();
                 }
 
-                existing.ClearQueue();
                 _devicesByPtr[devicePtr] = existing;
                 Interlocked.Increment(ref _reconnectCount);
             }
@@ -161,35 +234,60 @@ public sealed class GameInputDeviceRegistry
             return false;
         }
 
-        TrackedEntry? existing = null;
-        if (devicePtr != IntPtr.Zero)
+        lock (_lifecycleGate)
         {
-            _devicesByPtr.TryGetValue(devicePtr, out existing);
-        }
+            if (_disposed != 0)
+            {
+                return false;
+            }
 
-        if (existing is null && !string.IsNullOrWhiteSpace(instanceIdFallback))
-        {
-            _devices.TryGetValue(instanceIdFallback, out existing);
-        }
+            TrackedEntry? existing = null;
+            if (devicePtr != IntPtr.Zero)
+            {
+                _devicesByPtr.TryGetValue(devicePtr, out existing);
+            }
 
-        if (existing is null)
-        {
-            return false;
-        }
+            if (existing is null && !string.IsNullOrWhiteSpace(instanceIdFallback))
+            {
+                _devices.TryGetValue(instanceIdFallback, out existing);
+            }
 
-        lock (existing.StateGate)
-        {
-            existing.IsConnected = false;
-            existing.ConnectionGeneration++;
-            existing.LastState = GamepadState.Neutral;
-            existing.ConsecutiveErrors = 0;
-            existing.ConsecutiveErrorSinceTick = 0;
-            existing.NeedsPnPEnrichment = false;
-        }
+            if (existing is null)
+            {
+                return false;
+            }
 
-        existing.ClearQueue();
-        Interlocked.Increment(ref _disconnectCount);
-        return true;
+            lock (existing.StateGate)
+            {
+                if (!existing.IsConnected)
+                {
+                    return false;
+                }
+
+                if (devicePtr != IntPtr.Zero && existing.DevicePtr != devicePtr)
+                {
+                    return false;
+                }
+
+                if (devicePtr != IntPtr.Zero)
+                {
+                    _devicesByPtr.TryRemove(devicePtr, out _);
+                }
+
+                existing.IsConnected = false;
+                existing.ConnectionGeneration++;
+                existing.LastState = GamepadState.Neutral;
+                existing.LastReadingTimestamp = 0;
+                existing.ConsecutiveErrors = 0;
+                existing.ConsecutiveErrorSinceTick = 0;
+                existing.ReadingNotFoundSinceTick = 0;
+                existing.NeedsPnPEnrichment = false;
+                existing.ClearQueue();
+            }
+
+            Interlocked.Increment(ref _disconnectCount);
+            return true;
+        }
     }
 
     public bool TryEnqueueReadingFromCallback(
@@ -203,27 +301,27 @@ public sealed class GameInputDeviceRegistry
             return false;
         }
 
-        DeviceCaptureFrame frame;
         lock (tracked.StateGate)
         {
-            if (!tracked.IsConnected || tracked.DevicePtr != devicePtr)
+            if (!tracked.IsConnected || tracked.DevicePtr != devicePtr || tracked.NeedsPnPEnrichment)
             {
                 return false;
             }
 
-            if (tracked.NeedsPnPEnrichment)
+            if (readingTimestamp != 0 && readingTimestamp < tracked.LastReadingTimestamp)
             {
                 return false;
             }
 
-            var wasInError = tracked.ConsecutiveErrors > 0;
+            var wasInError = tracked.ConsecutiveErrors > 0 || tracked.ReadingNotFoundSinceTick > 0;
             tracked.ConsecutiveErrors = 0;
             tracked.ConsecutiveErrorSinceTick = 0;
+            tracked.ReadingNotFoundSinceTick = 0;
             tracked.LastReadingTimestamp = readingTimestamp;
             tracked.LastState = mapped;
 
             var status = wasInError ? CaptureReadStatus.Recovered : CaptureReadStatus.Valid;
-            frame = new DeviceCaptureFrame(
+            var frame = new DeviceCaptureFrame(
                 tracked.Descriptor,
                 mapped,
                 true,
@@ -327,20 +425,17 @@ public sealed class GameInputDeviceRegistry
         }
     }
 
-    public int DrainCurrentGenerationEvents(TrackedEntry tracked, List<DeviceCaptureFrame> destination)
+    public int DrainCurrentGenerationEvents(TrackedEntry tracked, long expectedGeneration, List<DeviceCaptureFrame> destination)
     {
-        long currentGeneration;
         lock (tracked.StateGate)
         {
-            if (!tracked.IsConnected || tracked.NeedsPnPEnrichment)
+            if (!tracked.IsConnected || tracked.NeedsPnPEnrichment || tracked.ConnectionGeneration != expectedGeneration)
             {
                 return 0;
             }
 
-            currentGeneration = tracked.ConnectionGeneration;
+            return tracked.DrainEventsForGeneration(expectedGeneration, destination);
         }
-
-        return tracked.DrainEventsForGeneration(currentGeneration, destination);
     }
 
     public bool TryCommitReading(
@@ -362,9 +457,16 @@ public sealed class GameInputDeviceRegistry
                 return false;
             }
 
-            var wasInError = tracked.ConsecutiveErrors > 0;
+            if (readingTimestamp != 0 && readingTimestamp < tracked.LastReadingTimestamp)
+            {
+                frame = null!;
+                return false;
+            }
+
+            var wasInError = tracked.ConsecutiveErrors > 0 || tracked.ReadingNotFoundSinceTick > 0;
             tracked.ConsecutiveErrors = 0;
             tracked.ConsecutiveErrorSinceTick = 0;
+            tracked.ReadingNotFoundSinceTick = 0;
 
             CaptureReadStatus status;
             if (readingTimestamp != tracked.LastReadingTimestamp)
@@ -399,33 +501,42 @@ public sealed class GameInputDeviceRegistry
         int hResult,
         out DeviceCaptureFrame frame)
     {
-        lock (tracked.StateGate)
+        lock (_lifecycleGate)
         {
-            if (!tracked.IsConnected || tracked.ConnectionGeneration != expectedGeneration)
+            lock (tracked.StateGate)
             {
-                frame = null!;
-                return false;
+                if (!tracked.IsConnected || tracked.ConnectionGeneration != expectedGeneration)
+                {
+                    frame = null!;
+                    return false;
+                }
+
+                if (tracked.DevicePtr != IntPtr.Zero)
+                {
+                    _devicesByPtr.TryRemove(tracked.DevicePtr, out _);
+                }
+
+                tracked.IsConnected = false;
+                tracked.ConnectionGeneration++;
+                tracked.LastState = GamepadState.Neutral;
+                tracked.LastReadingTimestamp = 0;
+                tracked.ConsecutiveErrors = 0;
+                tracked.ConsecutiveErrorSinceTick = 0;
+                tracked.ReadingNotFoundSinceTick = 0;
+                tracked.NeedsPnPEnrichment = false;
+                tracked.ClearQueue();
+                frame = new DeviceCaptureFrame(
+                    tracked.Descriptor,
+                    GamepadState.Neutral,
+                    false,
+                    nowTicks,
+                    CaptureReadStatus.Disconnected,
+                    $"GameInput disconnected (0x{hResult:X8}).",
+                    hResult,
+                    tracked.ConnectionGeneration);
+                return true;
             }
-
-            tracked.IsConnected = false;
-            tracked.ConnectionGeneration++;
-            tracked.LastState = GamepadState.Neutral;
-            tracked.ConsecutiveErrors = 0;
-            tracked.ConsecutiveErrorSinceTick = 0;
-            tracked.NeedsPnPEnrichment = false;
-            frame = new DeviceCaptureFrame(
-                tracked.Descriptor,
-                GamepadState.Neutral,
-                false,
-                nowTicks,
-                CaptureReadStatus.Disconnected,
-                $"GameInput disconnected (0x{hResult:X8}).",
-                hResult,
-                tracked.ConnectionGeneration);
         }
-
-        tracked.ClearQueue();
-        return true;
     }
 
     public bool TryHandleReadingNotFound(
@@ -442,11 +553,19 @@ public sealed class GameInputDeviceRegistry
                 return false;
             }
 
+            if (tracked.ReadingNotFoundSinceTick == 0)
+            {
+                tracked.ReadingNotFoundSinceTick = nowTicks;
+            }
+
             var errorExpired = tracked.ConsecutiveErrors > 0
                 && (tracked.ConsecutiveErrors >= PersistentErrorThreshold
                     || (tracked.ConsecutiveErrorSinceTick > 0 && nowTicks - tracked.ConsecutiveErrorSinceTick >= _errorExpiryTicks));
 
-            if (errorExpired)
+            var heldExpiredByNotFound = tracked.LastState != GamepadState.Neutral
+                && nowTicks - tracked.ReadingNotFoundSinceTick >= _readingNotFoundExpiryTicks;
+
+            if (errorExpired || heldExpiredByNotFound)
             {
                 tracked.LastState = GamepadState.Neutral;
                 frame = new DeviceCaptureFrame(
@@ -455,7 +574,9 @@ public sealed class GameInputDeviceRegistry
                     true,
                     nowTicks,
                     CaptureReadStatus.PersistentError,
-                    "Read error expired without valid reading.",
+                    errorExpired
+                        ? "Read error expired without valid reading."
+                        : "ReadingNotFound persisted beyond safe expiry.",
                     0,
                     expectedGeneration);
                 return true;
@@ -541,11 +662,18 @@ public sealed class GameInputDeviceRegistry
     {
         lock (_lifecycleGate)
         {
-            if (_disposed != 0)
+            if (_lifecycleState == LifecycleState.Disposed)
             {
-                return new ShutdownPhase1(false, IntPtr.Zero, 0, 0);
+                return new ShutdownPhase1(false, false, false, IntPtr.Zero, 0, 0);
             }
 
+            if (_lifecycleState == LifecycleState.Disposing)
+            {
+                return new ShutdownPhase1(false, true, false, IntPtr.Zero, 0, 0);
+            }
+
+            var wasInitializing = _lifecycleState == LifecycleState.Initializing;
+            _lifecycleState = LifecycleState.Disposing;
             Volatile.Write(ref _disposed, 1);
             var gi = _gameInput;
             var readingToken = _readingCallbackToken;
@@ -553,7 +681,7 @@ public sealed class GameInputDeviceRegistry
             _readingCallbackToken = 0;
             _deviceCallbackToken = 0;
             _gameInput = IntPtr.Zero;
-            return new ShutdownPhase1(true, gi, readingToken, deviceToken);
+            return new ShutdownPhase1(true, false, wasInitializing, gi, readingToken, deviceToken);
         }
     }
 
@@ -576,9 +704,8 @@ public sealed class GameInputDeviceRegistry
 
                     entry.IsConnected = false;
                     entry.ConnectionGeneration++;
+                    entry.ClearQueue();
                 }
-
-                entry.ClearQueue();
             }
 
             _devices.Clear();
@@ -595,31 +722,69 @@ public sealed class GameInputDeviceRegistry
         }
     }
 
-    public void DisposePhased(Action<IntPtr, ulong> unregisterCallback)
+    public void DisposePhased(Action<IntPtr, ulong> unregisterCallback, Action? onBeforeClearDelegates = null)
     {
         var phase1 = BeginShutdown();
+        if (phase1.WaitForExistingDispose)
+        {
+            _disposeCompleted.Wait();
+            return;
+        }
+
         if (!phase1.ShouldDispose)
         {
             return;
         }
 
-        if (phase1.GameInputPtr != IntPtr.Zero)
+        try
         {
-            if (phase1.ReadingCallbackToken != 0)
+            if (phase1.WasInitializing)
             {
-                unregisterCallback(phase1.GameInputPtr, phase1.ReadingCallbackToken);
+                _initCompleted.Wait();
             }
 
-            if (phase1.DeviceCallbackToken != 0)
+            if (phase1.GameInputPtr != IntPtr.Zero)
             {
-                unregisterCallback(phase1.GameInputPtr, phase1.DeviceCallbackToken);
+                if (phase1.ReadingCallbackToken != 0)
+                {
+                    unregisterCallback(phase1.GameInputPtr, phase1.ReadingCallbackToken);
+                }
+
+                if (phase1.DeviceCallbackToken != 0)
+                {
+                    unregisterCallback(phase1.GameInputPtr, phase1.DeviceCallbackToken);
+                }
+            }
+
+            CompleteShutdown(phase1.GameInputPtr);
+            onBeforeClearDelegates?.Invoke();
+        }
+        finally
+        {
+            lock (_lifecycleGate)
+            {
+                _lifecycleState = LifecycleState.Disposed;
+                _disposeCompleted.Set();
             }
         }
-
-        CompleteShutdown(phase1.GameInputPtr);
     }
 
-    public readonly record struct ShutdownPhase1(bool ShouldDispose, IntPtr GameInputPtr, ulong ReadingCallbackToken, ulong DeviceCallbackToken);
+    private enum LifecycleState
+    {
+        Uninitialized = 0,
+        Initializing = 1,
+        Initialized = 2,
+        Disposing = 3,
+        Disposed = 4
+    }
+
+    public readonly record struct ShutdownPhase1(
+        bool ShouldDispose,
+        bool WaitForExistingDispose,
+        bool WasInitializing,
+        IntPtr GameInputPtr,
+        ulong ReadingCallbackToken,
+        ulong DeviceCallbackToken);
 
     public readonly record struct ReadSnapshot(IntPtr DevicePtr, long ConnectionGeneration, DeviceDescriptor Descriptor, bool NeedsPnPEnrichment);
 
@@ -645,6 +810,8 @@ public sealed class GameInputDeviceRegistry
         public int ConsecutiveErrors { get; set; }
 
         public long ConsecutiveErrorSinceTick { get; set; }
+
+        public long ReadingNotFoundSinceTick { get; set; }
 
         public GamepadState LastState { get; set; } = GamepadState.Neutral;
 
