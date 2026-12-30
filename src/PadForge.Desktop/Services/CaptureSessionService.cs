@@ -496,6 +496,7 @@ public sealed class CaptureSessionService : IDisposable
                 throw new OperationCanceledException("Activación cancelada o parada de emergencia solicitada.");
             }
 
+            var routingSessionGeneration = _routeFaultRecovery.BeginSession();
             var coordinator = new RemappingCoordinator(
                 _gameInputSource,
                 _identityResolver,
@@ -504,7 +505,7 @@ public sealed class CaptureSessionService : IDisposable
                 _realRoutingEngine.Metrics,
                 _logger,
                 ReadConnectedXInputSummaries,
-                OnRoutingFaulted);
+                (virtualId, detail) => OnRoutingFaulted(routingSessionGeneration, virtualId, detail));
 
             coordinator.SetAllowedPhysicalKeys(distinctKeys);
             foreach (var route in routes)
@@ -709,8 +710,17 @@ public sealed class CaptureSessionService : IDisposable
         }
     }
 
-    private async Task<StopOperationResult> RunIndependentCleanupStagesAsync(bool hadIsolation, bool stopRealEngine, bool isEmergency)
+    private async Task<StopOperationResult> RunIndependentCleanupStagesAsync(
+        bool hadIsolation,
+        bool stopRealEngine,
+        bool isEmergency,
+        bool invalidateRecoverySession = true)
     {
+        if (invalidateRecoverySession)
+        {
+            _routeFaultRecovery.InvalidateSession();
+        }
+
         await _healthReporter.StopAsync().ConfigureAwait(false);
         Volatile.Write(ref _isRealRoutingActive, false);
         Volatile.Write(ref _isGameModeActive, false);
@@ -990,10 +1000,14 @@ public sealed class CaptureSessionService : IDisposable
         return stopResult;
     }
 
-    private void OnRoutingFaulted(string virtualId, string detail)
+    private void OnRoutingFaulted(long sessionGeneration, string virtualId, string detail)
     {
-        SetOperationalMode(OperationalMode.RecoveryRequired);
-        _routeFaultRecovery.ScheduleRecovery(virtualId, detail);
+        if (sessionGeneration != _routeFaultRecovery.CurrentSessionGeneration)
+        {
+            return;
+        }
+
+        _routeFaultRecovery.ScheduleRecovery(virtualId, detail, sessionGeneration);
     }
 
     private HashSet<string> SnapshotCurrentVirtualInstanceIds()
@@ -1083,7 +1097,11 @@ public sealed class CaptureSessionService : IDisposable
             var hadIsolation = Volatile.Read(ref _isGameModeActive)
                 || Volatile.Read(ref _isSupervisedDiagnosticActive)
                 || _isolationService.ActiveRecord is not null;
-            return await RunIndependentCleanupStagesAsync(hadIsolation, stopRealEngine: true, isEmergency: false).ConfigureAwait(false);
+            return await RunIndependentCleanupStagesAsync(
+                hadIsolation,
+                stopRealEngine: true,
+                isEmergency: false,
+                invalidateRecoverySession: false).ConfigureAwait(false);
         }
         finally
         {

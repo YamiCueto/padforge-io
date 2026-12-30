@@ -428,26 +428,18 @@ internal static class Program
         return $"S:[{slotPart}]H:[{hidPart}]";
     }
 
-    private static async Task<(bool Stable, int Checks)> VerifyTopologyStabilityAsync(
+    private static Task<(bool Stable, int Checks)> VerifyTopologyStabilityAsync(
         XInputDiagnosticProbe xinputProbe,
         Win32PnPDeviceEnumerator enumerator,
-        string initialSignature)
-    {
-        var previous = initialSignature;
-        for (var check = 1; check <= 2; check++)
-        {
-            await Task.Delay(100);
-            var current = BuildTopologySignature(xinputProbe.ReadAllSlots(), enumerator.EnumerateHidGamepads());
-            if (string.Equals(previous, current, StringComparison.OrdinalIgnoreCase))
+        string initialSignature) =>
+        IsolationProbeEvaluator.VerifyTopologyStabilityAsync(
+            initialSignature,
+            async () =>
             {
-                return (true, check);
-            }
-
-            previous = current;
-        }
-
-        return (false, 2);
-    }
+                await Task.Delay(100);
+                return BuildTopologySignature(xinputProbe.ReadAllSlots(), enumerator.EnumerateHidGamepads());
+            },
+            confirmationChecks: 2);
 
     private static HandleOpenResult ProbeReadHandle(string devicePath)
     {

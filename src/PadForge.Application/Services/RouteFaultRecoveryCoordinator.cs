@@ -14,6 +14,7 @@ public sealed class RouteFaultRecoveryCoordinator : IDisposable
     private readonly object _stateGate = new();
     private readonly HashSet<string> _faultedRoutes = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _disposeCts = new();
+    private long _activeSessionGeneration;
     private Task? _activeRecoveryTask;
     private bool _disposed;
 
@@ -35,6 +36,8 @@ public sealed class RouteFaultRecoveryCoordinator : IDisposable
         _onOperationalTransition = onOperationalTransition;
         _logger = logger ?? NullStructuredLogger.Instance;
     }
+
+    public long CurrentSessionGeneration => Volatile.Read(ref _activeSessionGeneration);
 
     public Task? ActiveRecoveryTask
     {
@@ -58,7 +61,25 @@ public sealed class RouteFaultRecoveryCoordinator : IDisposable
         }
     }
 
-    public void ScheduleRecovery(string faultedVirtualId, string detail)
+    public long BeginSession()
+    {
+        lock (_stateGate)
+        {
+            _faultedRoutes.Clear();
+            return Interlocked.Increment(ref _activeSessionGeneration);
+        }
+    }
+
+    public void InvalidateSession()
+    {
+        lock (_stateGate)
+        {
+            _faultedRoutes.Clear();
+            Interlocked.Increment(ref _activeSessionGeneration);
+        }
+    }
+
+    public void ScheduleRecovery(string faultedVirtualId, string detail, long? sessionGeneration = null)
     {
         if (string.IsNullOrWhiteSpace(faultedVirtualId))
         {
@@ -72,22 +93,43 @@ public sealed class RouteFaultRecoveryCoordinator : IDisposable
                 return;
             }
 
+            var targetGeneration = sessionGeneration ?? Volatile.Read(ref _activeSessionGeneration);
+            if (targetGeneration != Volatile.Read(ref _activeSessionGeneration))
+            {
+                _logger.Log(
+                    StructuredLogLevel.Information,
+                    "RouteRecovery",
+                    "StaleRecoveryIgnored",
+                    $"Recuperación obsoleta descartada para '{faultedVirtualId}' (gen={targetGeneration}, actual={Volatile.Read(ref _activeSessionGeneration)}).",
+                    virtualIdentity: faultedVirtualId,
+                    result: "IgnoredStale");
+                return;
+            }
+
             _faultedRoutes.Add(faultedVirtualId);
             _logger.Log(
                 StructuredLogLevel.Critical,
                 "RouteRecovery",
                 "RecoveryScheduled",
-                $"Recuperación programada fuera del hilo del motor para '{faultedVirtualId}': {detail}",
+                $"Recuperación programada fuera del hilo del motor para '{faultedVirtualId}' (gen={targetGeneration}): {detail}",
                 virtualIdentity: faultedVirtualId,
                 result: "Scheduled");
 
             var previous = _activeRecoveryTask;
             var token = _disposeCts.Token;
-            _activeRecoveryTask = Task.Run(() => RunRecoveryAsync(previous, faultedVirtualId, detail, token), CancellationToken.None);
+            _activeRecoveryTask = Task.Run(() => RunRecoveryAsync(previous, targetGeneration, faultedVirtualId, detail, token), CancellationToken.None);
         }
     }
 
-    private async Task RunRecoveryAsync(Task? previousTask, string faultedVirtualId, string detail, CancellationToken cancellationToken)
+    private bool IsCurrentGeneration(long targetGeneration) =>
+        !_disposed && Volatile.Read(ref _activeSessionGeneration) == targetGeneration;
+
+    private async Task RunRecoveryAsync(
+        Task? previousTask,
+        long targetGeneration,
+        string faultedVirtualId,
+        string detail,
+        CancellationToken cancellationToken)
     {
         if (previousTask is not null)
         {
@@ -100,10 +142,22 @@ public sealed class RouteFaultRecoveryCoordinator : IDisposable
             }
         }
 
+        if (!IsCurrentGeneration(targetGeneration))
+        {
+            LogStaleIgnored(faultedVirtualId, targetGeneration);
+            return;
+        }
+
         var entered = false;
         try
         {
             entered = await _recoveryGate.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
+            if (!IsCurrentGeneration(targetGeneration))
+            {
+                LogStaleIgnored(faultedVirtualId, targetGeneration);
+                return;
+            }
+
             if (!entered)
             {
                 _onOperationalTransition(
@@ -130,12 +184,21 @@ public sealed class RouteFaultRecoveryCoordinator : IDisposable
                     result: "Failed");
             }
 
+            if (!IsCurrentGeneration(targetGeneration))
+            {
+                LogStaleIgnored(faultedVirtualId, targetGeneration);
+                return;
+            }
+
             var healthyRoutes = _getRemainingHealthyRouteIds();
             if (removed && healthyRoutes.Count > 0)
             {
                 lock (_stateGate)
                 {
-                    _faultedRoutes.Remove(faultedVirtualId);
+                    if (Volatile.Read(ref _activeSessionGeneration) == targetGeneration)
+                    {
+                        _faultedRoutes.Remove(faultedVirtualId);
+                    }
                 }
 
                 _logger.Log(
@@ -148,7 +211,19 @@ public sealed class RouteFaultRecoveryCoordinator : IDisposable
                 return;
             }
 
+            if (!IsCurrentGeneration(targetGeneration))
+            {
+                LogStaleIgnored(faultedVirtualId, targetGeneration);
+                return;
+            }
+
             var stopResult = await _executeSafeFullTeardownAsync(CancellationToken.None).ConfigureAwait(false);
+            if (!IsCurrentGeneration(targetGeneration))
+            {
+                LogStaleIgnored(faultedVirtualId, targetGeneration);
+                return;
+            }
+
             var targetMode = stopResult.RequiresRecovery || !stopResult.Succeeded
                 ? OperationalMode.RecoveryRequired
                 : OperationalMode.Faulted;
@@ -172,6 +247,12 @@ public sealed class RouteFaultRecoveryCoordinator : IDisposable
         }
         catch (Exception ex)
         {
+            if (!IsCurrentGeneration(targetGeneration))
+            {
+                LogStaleIgnored(faultedVirtualId, targetGeneration);
+                return;
+            }
+
             _logger.Log(
                 StructuredLogLevel.Critical,
                 "RouteRecovery",
@@ -190,6 +271,17 @@ public sealed class RouteFaultRecoveryCoordinator : IDisposable
         }
     }
 
+    private void LogStaleIgnored(string faultedVirtualId, long targetGeneration)
+    {
+        _logger.Log(
+            StructuredLogLevel.Information,
+            "RouteRecovery",
+            "StaleRecoveryIgnored",
+            $"Recuperación obsoleta finalizada sin modificar la sesión actual para '{faultedVirtualId}' (gen={targetGeneration}, actual={Volatile.Read(ref _activeSessionGeneration)}).",
+            virtualIdentity: faultedVirtualId,
+            result: "IgnoredStale");
+    }
+
     public void Dispose()
     {
         Task? pending;
@@ -201,6 +293,7 @@ public sealed class RouteFaultRecoveryCoordinator : IDisposable
             }
 
             _disposed = true;
+            Interlocked.Increment(ref _activeSessionGeneration);
             pending = _activeRecoveryTask;
         }
 

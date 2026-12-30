@@ -333,6 +333,83 @@ public sealed class P02FinalStabilizationTests
         Assert.Equal(ProbeVerdict.Inconclusive, ExternalProbeResultParser.Parse(0, oldSchemaJson, string.Empty, 2).Verdict);
     }
 
+    [Fact]
+    public async Task TopologyStability_SequenceA_B_B_ReturnsUnstable()
+    {
+        var sequenceABB = new Queue<string>(["B", "B"]);
+        var resultABB = await IsolationProbeEvaluator.VerifyTopologyStabilityAsync(
+            "A",
+            () => Task.FromResult(sequenceABB.Dequeue()),
+            confirmationChecks: 2);
+        Assert.False(resultABB.Stable);
+        Assert.Equal(1, resultABB.Checks);
+
+        var sequenceAAB = new Queue<string>(["A", "B"]);
+        var resultAAB = await IsolationProbeEvaluator.VerifyTopologyStabilityAsync(
+            "A",
+            () => Task.FromResult(sequenceAAB.Dequeue()),
+            confirmationChecks: 2);
+        Assert.False(resultAAB.Stable);
+        Assert.Equal(2, resultAAB.Checks);
+
+        var sequenceAAA = new Queue<string>(["A", "A"]);
+        var resultAAA = await IsolationProbeEvaluator.VerifyTopologyStabilityAsync(
+            "A",
+            () => Task.FromResult(sequenceAAA.Dequeue()),
+            confirmationChecks: 2);
+        Assert.True(resultAAA.Stable);
+        Assert.Equal(2, resultAAA.Checks);
+    }
+
+    [Fact]
+    public async Task RouteFaultRecovery_StaleRecoveryFromPreviousSession_DoesNotMutateNewSession()
+    {
+        var oldEntered = new ManualResetEventSlim(false);
+        var allowOldFinish = new ManualResetEventSlim(false);
+        var teardownCalls = 0;
+        var transitions = new List<OperationalMode>();
+
+        using var recovery = new RouteFaultRecoveryCoordinator(
+            async (_, _) =>
+            {
+                oldEntered.Set();
+                await Task.Run(() => allowOldFinish.Wait(TimeSpan.FromSeconds(3)));
+                return false;
+            },
+            () => [],
+            _ =>
+            {
+                Interlocked.Increment(ref teardownCalls);
+                return Task.FromResult(new StopOperationResult(false, true, true, true, false, true, 1, ["residual"], "INCOMPLETA"));
+            },
+            (mode, _) =>
+            {
+                lock (transitions)
+                {
+                    transitions.Add(mode);
+                }
+            });
+
+        var gen1 = recovery.BeginSession();
+        recovery.ScheduleRecovery("virtual:old", "Old fault", gen1);
+        var pendingOld = recovery.ActiveRecoveryTask;
+        Assert.NotNull(pendingOld);
+        Assert.True(oldEntered.Wait(TimeSpan.FromSeconds(2)));
+
+        var gen2 = recovery.BeginSession();
+        Assert.True(gen2 > gen1);
+
+        recovery.ScheduleRecovery("virtual:old-late", "Late fault", gen1);
+        Assert.Empty(recovery.FaultedVirtualIds);
+
+        allowOldFinish.Set();
+        await pendingOld.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.Equal(0, teardownCalls);
+        Assert.Empty(transitions);
+        Assert.Empty(recovery.FaultedVirtualIds);
+    }
+
     private static string BuildSchemaV3Json(
         int schemaVersion = 3,
         string scenario = "GAME_MODE",

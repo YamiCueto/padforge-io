@@ -452,4 +452,23 @@ public static class IsolationProbeEvaluator
                 : ("INCONCLUSIVE", ExitInconclusive)
         };
     }
+
+    public static async Task<(bool Stable, int Checks)> VerifyTopologyStabilityAsync(
+        string initialSignature,
+        Func<Task<string>> captureSignatureAsync,
+        int confirmationChecks = 2)
+    {
+        ArgumentNullException.ThrowIfNull(captureSignatureAsync);
+        var checks = Math.Max(1, confirmationChecks);
+        for (var check = 1; check <= checks; check++)
+        {
+            var current = await captureSignatureAsync().ConfigureAwait(false);
+            if (!string.Equals(initialSignature, current, StringComparison.OrdinalIgnoreCase))
+            {
+                return (false, check);
+            }
+        }
+
+        return (true, checks);
+    }
 }

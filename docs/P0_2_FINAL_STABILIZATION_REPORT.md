@@ -2,9 +2,9 @@
 
 Fecha: 2026-12-29
 Commit auditado (línea base): `0b43c347e3bea7d5867fdd0b96189962c01ecf91`
-Línea base de pruebas previa: `207/207`
-Resultado actual de pruebas: **`215/215`** (`208` unitarias + `7` integración)
-Estado: **LISTO PARA PRUEBA MANUAL SEGURA Y REPRODUCIBLE CON AMBOS DATA FROG S80** (sin instalador `beta.3` ni `ADR-008`)
+Línea base de pruebas previa: `207/207` (`215/215` en el cierre inicial de P0.2)
+Resultado actual de pruebas: **`217/217`** (`210` unitarias + `7` integración)
+Estado: **LISTO PARA REVISIÓN INDEPENDIENTE Y VALIDACIÓN FÍSICA CON AMBOS DATA FROG S80** (sin instalador `beta.3` ni `ADR-008`)
 
 ## 1. Resumen de los 5 defectos cerrados
 
@@ -41,15 +41,38 @@ Estado: **LISTO PARA PRUEBA MANUAL SEGURA Y REPRODUCIBLE CON AMBOS DATA FROG S80
 
 Nota: en los 4 archivos de pruebas existentes únicamente se explicitó `AllNonRawLayersIsolated: true` o se actualizó el fixture JSON al nuevo `SchemaVersion = 3`; no se debilitó ninguna aserción existente.
 
-## 3. Evidencia de validación
+## 3. Cierre puntual de P0.2 (sobre `0ad91abfb35185b7edc7eae2fe97eba764394bb1`)
+
+1. **Estabilidad de topología `A → B → B`:** Se extrajo `IsolationProbeEvaluator.VerifyTopologyStabilityAsync` comparando **siempre** cada lectura de confirmación contra `initialSignature` (nunca actualizando `previous = current`). Una secuencia `A → B → B` o `A → A → B` invalida inmediatamente la evaluación (`INCONCLUSIVE_UNSTABLE_TOPOLOGY`). `tools/PadForge.IsolationProbe/Program.cs` delega en este método puro.
+   - Prueba: `TopologyStability_SequenceA_B_B_ReturnsUnstable`.
+2. **Aislamiento generacional de recuperaciones asíncronas:** `RouteFaultRecoveryCoordinator` incorpora `_activeSessionGeneration`, `BeginSession()` e `InvalidateSession()`. `CaptureSessionService` captura la generación al iniciar cada sesión de enrutamiento y la vincula al callback `OnRoutingFaulted(sessionGeneration, ...)`. `RunRecoveryAsync` verifica la vigencia de la generación antes de adquirir el gate, tras adquirirlo, antes de retirar el virtual, antes del teardown completo y antes de transicionar el modo operativo. Una recuperación antigua jamás altera una sesión posterior. Durante el teardown iniciado por la propia recuperación (`invalidateRecoverySession: false`), la sesión no se auto-invalida antes de publicar el resultado final.
+   - Prueba: `RouteFaultRecovery_StaleRecoveryFromPreviousSession_DoesNotMutateNewSession`.
+
+## 4. Alcance real de los timeouts de ViGEm y limpieza de emergencia
+
+Es fundamental no sobreprometer garantías que el stack nativo de Windows no ofrece:
+
+- **Las llamadas nativas de `Nefarius.ViGEm.Client` (`Connect`, `SubmitReport`, `Disconnect`) son síncronas y NO soportan cancelación nativa mientras se ejecutan dentro del driver `ViGEmBus.sys`.**
+- `ViGEmVirtualGamepadSink` deliberadamente **no** envuelve estas llamadas en `Task.Run` para simular una cancelación falsa (ya que el hilo nativo seguiría bloqueado y se arriesgaría corrupción o doble acceso al controlador).
+- Los parámetros `operationLockTimeout` y `CancellationToken` en `ViGEmVirtualGamepadSink` protegen exclusivamente:
+  - La espera de adquisición del `SemaphoreSlim OperationGate` por controlador.
+  - Las pausas entre reintentos (por ejemplo, entre intentos de `Disconnect()`).
+- Si una llamada nativa queda bloqueada indefinidamente en el kernel:
+  - Los intentos concurrentes sobre **ese mismo controlador** reciben `TimeoutException` (o `OperationCanceledException` si el token ya estaba cancelado) sin ejecutar operaciones nativas peligrosas en paralelo.
+  - El **segundo mando virtual** permanece operativo gracias al bloqueo independiente por controlador.
+  - En `Dispose()` y en limpieza de emergencia, ese controlador ocupado se omite de forma segura y `_client` se retiene para evitar corrupción nativa; de forma análoga, `RemappingEngineService` no descarta `_loopTask`, no libera `_wakeupSignal`/`_lifecycleGate` y transiciona a `Faulted` (nunca a `Stopped`) si el bucle no termina dentro de `_stopTimeout`.
+  - La restauración de HidHide continúa ejecutándose de forma independiente en `GameModeOrchestrator.ExecuteIndependentCleanupAsync` para no dejar los mandos físicos ocultos.
+  - En este escenario extremo, la recuperación final del proceso/dispositivo residual puede requerir cerrar/reiniciar PADFORGE o intervención humana (y así se refleja mediante `RecoveryRequired`).
+
+## 5. Evidencia de validación
 
 | Comprobación | Resultado |
 |---|---|
-| `dotnet build PadForge.slnx --configuration Release` | **PASS** — `0` advertencias, `0` errores (`7.23 s`) |
-| `dotnet build tools/PadForge.IsolationProbe/PadForge.IsolationProbe.csproj --configuration Release` | **PASS** — `0` advertencias, `0` errores (`1.51 s`) |
-| `PadForge.UnitTests` (`Release`, `--no-build`) | **PASS** — `208/208` aprobadas (`408 ms`, `+8` nuevas pruebas en [P02FinalStabilizationTests.cs](file:///c:/Users/YAMI/projects/padforge-io/tests/PadForge.UnitTests/P02FinalStabilizationTests.cs)) |
-| `PadForge.IntegrationTests` (`Release`, `--no-build`) | **PASS** — `7/7` aprobadas (`32 ms`) |
-| Total suite automatizada | **PASS** — **`215/215` aprobadas**, `0` fallidas, `0` omitidas |
+| `dotnet build PadForge.slnx --configuration Release` | **PASS** — `0` advertencias, `0` errores |
+| `dotnet build tools/PadForge.IsolationProbe/PadForge.IsolationProbe.csproj --configuration Release` | **PASS** — `0` advertencias, `0` errores |
+| `PadForge.UnitTests` (`Release`, `--no-build`) | **PASS** — `210/210` aprobadas (`+2` nuevas pruebas de cierre puntual P0.2) |
+| `PadForge.IntegrationTests` (`Release`, `--no-build`) | **PASS** — `7/7` aprobadas |
+| Total suite automatizada | **PASS** — **`217/217` aprobadas**, `0` fallidas, `0` omitidas |
 | `git diff --check` | **PASS** — limpio |
 | Escaneo de comentarios (`src/`, `tests/`, `tools/`) | **PASS** — `ZERO COMMENTS FOUND` |
 
