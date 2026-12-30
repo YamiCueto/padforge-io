@@ -283,7 +283,8 @@ public sealed class LoggingAndIsolationClassificationTests
         var rawInputProbe = new ExternalProbeResult(
             ProbeVerdict.Inconclusive,
             "RawInput sigue enumerando nodos físicos",
-            Scenario: "GAME_MODE_RAWINPUT_ENUM_VISIBLE");
+            Scenario: "GAME_MODE_RAWINPUT_ENUM_VISIBLE",
+            RawInputAccessBlocked: true);
 
         var blocked = await GameModeOrchestrator.FinalizeIsolationAsync(
             2,

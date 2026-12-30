@@ -10,7 +10,8 @@ public static class GameModeOrchestrator
         Func<bool> isEmergencyRequested,
         Func<CancellationToken, Task<StopOperationResult>> runStagedCleanupAsync,
         CancellationToken cancellationToken,
-        bool allowSupervisedRawInputPending = false)
+        bool allowSupervisedRawInputPending = false,
+        Func<CancellationToken, Task>? enableRoutingAfterIsolationAsync = null)
     {
         var routeText = SpanishText.FormatRoutes(routeCount);
         ExternalProbeResult probe;
@@ -38,11 +39,17 @@ public static class GameModeOrchestrator
         {
             var isRawInputEnumOnly = probe.Verdict == ProbeVerdict.Inconclusive
                 && string.Equals(probe.Scenario, "GAME_MODE_RAWINPUT_ENUM_VISIBLE", StringComparison.OrdinalIgnoreCase)
-                && !probe.RawInputAccessLeakDetected;
+                && !probe.RawInputAccessLeakDetected
+                && probe.RawInputAccessBlocked;
 
             var canRunSupervised = allowSupervisedRawInputPending && isRawInputEnumOnly;
             if (canRunSupervised)
             {
+                if (enableRoutingAfterIsolationAsync is not null)
+                {
+                    await enableRoutingAfterIsolationAsync(cancellationToken).ConfigureAwait(false);
+                }
+
                 return (
                     true,
                     OperationalMode.SupervisedDiagnosticActive,
@@ -66,6 +73,11 @@ public static class GameModeOrchestrator
                 ? " Las capas de acceso (XInput, DirectInput8, WinMM, GameInput y HID) están bloqueadas; puedes iniciar manualmente Diagnóstico supervisado."
                 : string.Empty;
             return (false, mode, false, false, $"Modo juego bloqueado ({label}): {probe.Message}{hint} {failCleanup.SummaryMessage}");
+        }
+
+        if (enableRoutingAfterIsolationAsync is not null)
+        {
+            await enableRoutingAfterIsolationAsync(cancellationToken).ConfigureAwait(false);
         }
 
         return (true, OperationalMode.GameModeActive, true, true, $"Modo juego activo para {routeText}. Aislamiento externo verificado ({probe.Message}).");

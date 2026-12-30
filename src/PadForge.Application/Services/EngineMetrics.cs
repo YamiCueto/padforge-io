@@ -91,6 +91,12 @@ public sealed class EngineMetrics
     private long _errorCount;
     private long _retryCount;
     private long _neutralizeFailures;
+    private long _effectiveSubmits;
+    private long _skippedUnchangedSubmits;
+    private long _virtualInitializations;
+    private long _neutralizationsSucceeded;
+    private long _virtualRemovalsAfterFailure;
+    private long _submitErrors;
     private string? _lastError;
 
     public void RecordCycle(long timestampTicks, int frameCount, double inputReceiveMs, double profileProcessMs, double sinkSubmitMs, double totalInternalMs)
@@ -111,6 +117,23 @@ public sealed class EngineMetrics
     }
 
     public void RecordRetry() => Interlocked.Increment(ref _retryCount);
+
+    public void RecordEffectiveSubmit() => Interlocked.Increment(ref _effectiveSubmits);
+
+    public void RecordSkippedUnchangedSubmit() => Interlocked.Increment(ref _skippedUnchangedSubmits);
+
+    public void RecordVirtualInitialization() => Interlocked.Increment(ref _virtualInitializations);
+
+    public void RecordNeutralizationSucceeded() => Interlocked.Increment(ref _neutralizationsSucceeded);
+
+    public void RecordVirtualRemovalAfterFailure() => Interlocked.Increment(ref _virtualRemovalsAfterFailure);
+
+    public void RecordSubmitError(string message)
+    {
+        Interlocked.Increment(ref _submitErrors);
+        Interlocked.Increment(ref _errorCount);
+        Volatile.Write(ref _lastError, message);
+    }
 
     public void RecordNeutralizeFailure(string message)
     {
@@ -135,7 +158,13 @@ public sealed class EngineMetrics
             _profileProcess.GetSnapshot(),
             _sinkSubmit.GetSnapshot(),
             _totalInternal.GetSnapshot(),
-            Volatile.Read(ref _lastError));
+            Volatile.Read(ref _lastError),
+            Volatile.Read(ref _effectiveSubmits),
+            Volatile.Read(ref _skippedUnchangedSubmits),
+            Volatile.Read(ref _virtualInitializations),
+            Volatile.Read(ref _neutralizationsSucceeded),
+            Volatile.Read(ref _virtualRemovalsAfterFailure),
+            Volatile.Read(ref _submitErrors));
 
     public void Reset()
     {
@@ -150,6 +179,12 @@ public sealed class EngineMetrics
         Interlocked.Exchange(ref _errorCount, 0);
         Interlocked.Exchange(ref _retryCount, 0);
         Interlocked.Exchange(ref _neutralizeFailures, 0);
+        Interlocked.Exchange(ref _effectiveSubmits, 0);
+        Interlocked.Exchange(ref _skippedUnchangedSubmits, 0);
+        Interlocked.Exchange(ref _virtualInitializations, 0);
+        Interlocked.Exchange(ref _neutralizationsSucceeded, 0);
+        Interlocked.Exchange(ref _virtualRemovalsAfterFailure, 0);
+        Interlocked.Exchange(ref _submitErrors, 0);
         Volatile.Write(ref _lastError, null);
     }
 }

@@ -27,10 +27,13 @@ public sealed class CaptureSessionService : IDisposable
     private readonly IStructuredLogger _logger;
     private readonly RemappingEngineService _previewEngine;
     private readonly RemappingEngineService _realRoutingEngine;
+    private readonly RateLimitedHealthReporter _healthReporter;
     private readonly SemaphoreSlim _sessionGate = new(1, 1);
     private readonly object _gate = new();
     private RemappingCoordinator _previewCoordinator;
     private RemappingCoordinator? _realRoutingCoordinator;
+    private long _lastHealthWallTick;
+    private TimeSpan _lastHealthCpuTime;
     private CaptureMode _activeMode = CaptureMode.Simulated;
     private int _operationalMode = (int)OperationalMode.Stopped;
     private int _emergencyRequested;
@@ -74,6 +77,15 @@ public sealed class CaptureSessionService : IDisposable
             _previewSink,
             _previewEngine.Metrics,
             _logger);
+        _healthReporter = new RateLimitedHealthReporter(
+            TimeSpan.FromSeconds(30),
+            EmitHealthSnapshotAsync,
+            (count, ex) => _logger.Log(
+                StructuredLogLevel.Warning,
+                "Diagnostics",
+                "HealthSnapshotError",
+                $"Error generando telemetría de salud (acumulados: {count}): {ex.Message}",
+                result: "Error"));
     }
 
     public CaptureMode ActiveMode => _activeMode;
@@ -443,7 +455,8 @@ public sealed class CaptureSessionService : IDisposable
                 _realViGEmSink,
                 _realRoutingEngine.Metrics,
                 _logger,
-                ReadConnectedXInputSummaries);
+                ReadConnectedXInputSummaries,
+                OnRoutingFaulted);
 
             coordinator.SetAllowedPhysicalKeys(distinctKeys);
             foreach (var route in routes)
@@ -477,20 +490,19 @@ public sealed class CaptureSessionService : IDisposable
                 _realRoutingCoordinator = coordinator;
             }
 
-            await _realRoutingEngine.StartAsync(
-                coordinator,
-                _gameInputSource,
-                RemoveAllRealVirtualsInternalAsync,
-                cancellationToken).ConfigureAwait(false);
-
-            Volatile.Write(ref _isRealRoutingActive, true);
-            Volatile.Write(ref _isGameModeActive, false);
-            Volatile.Write(ref _isExternalIsolationVerified, false);
-
             var routeText = SpanishText.FormatRoutes(routes.Count);
             if (!enableIsolation)
             {
+                await _realRoutingEngine.StartAsync(
+                    coordinator,
+                    _gameInputSource,
+                    RemoveAllRealVirtualsInternalAsync,
+                    cancellationToken).ConfigureAwait(false);
+                Volatile.Write(ref _isRealRoutingActive, true);
+                Volatile.Write(ref _isGameModeActive, false);
+                Volatile.Write(ref _isExternalIsolationVerified, false);
                 SetOperationalMode(OperationalMode.RoutingExperimental);
+                await StartHealthTelemetryAsync(routeText).ConfigureAwait(false);
                 return (true, $"Enrutamiento experimental activo para {routeText}. Los mandos físicos y virtuales pueden producir entradas duplicadas.");
             }
 
@@ -503,7 +515,12 @@ public sealed class CaptureSessionService : IDisposable
                 () => Volatile.Read(ref _emergencyRequested) != 0,
                 _ => RunIndependentCleanupStagesAsync(hadIsolation: true, stopRealEngine: true, isEmergency: Volatile.Read(ref _emergencyRequested) != 0),
                 cancellationToken,
-                allowSupervisedRawInputPending: forceAllowSupervised || Volatile.Read(ref _allowSupervisedDiagnosticSession)).ConfigureAwait(false);
+                allowSupervisedRawInputPending: forceAllowSupervised || Volatile.Read(ref _allowSupervisedDiagnosticSession),
+                enableRoutingAfterIsolationAsync: ct => _realRoutingEngine.StartAsync(
+                    coordinator,
+                    _gameInputSource,
+                    RemoveAllRealVirtualsInternalAsync,
+                    ct)).ConfigureAwait(false);
 
             var supervised = finalized.ResultingMode == OperationalMode.SupervisedDiagnosticActive;
             var offerSupervised = finalized.ResultingMode == OperationalMode.ActivationBlockedInconclusive;
@@ -537,6 +554,7 @@ public sealed class CaptureSessionService : IDisposable
                 supervised ? "SupervisedDiagnosticStarted" : "GameModeStarted",
                 finalMessage,
                 result: finalized.ResultingMode.ToString());
+            await StartHealthTelemetryAsync(finalized.ResultingMode.ToString()).ConfigureAwait(false);
             return (true, finalMessage);
         }
         catch (Exception ex)
@@ -625,6 +643,7 @@ public sealed class CaptureSessionService : IDisposable
 
     private async Task<StopOperationResult> RunIndependentCleanupStagesAsync(bool hadIsolation, bool stopRealEngine, bool isEmergency)
     {
+        await _healthReporter.StopAsync().ConfigureAwait(false);
         Volatile.Write(ref _isRealRoutingActive, false);
         Volatile.Write(ref _isGameModeActive, false);
         Volatile.Write(ref _isSupervisedDiagnosticActive, false);
@@ -687,74 +706,13 @@ public sealed class CaptureSessionService : IDisposable
 
             var stdout = await stdoutTask.ConfigureAwait(false);
             var stderr = await stderrTask.ConfigureAwait(false);
-            var scenario = string.Empty;
-            var rawEnumCount = 0;
-            var rawOpenCount = 0;
-            var rawBlockedCount = 0;
-            var rawOtherErrCount = 0;
-            try
-            {
-                using var doc = JsonDocument.Parse(stdout);
-                if (doc.RootElement.TryGetProperty("Scenario", out var sc))
-                {
-                    scenario = sc.GetString() ?? string.Empty;
-                }
-
-                if (doc.RootElement.TryGetProperty("RawInputPhysicalCount", out var rc))
-                {
-                    rawEnumCount = rc.GetInt32();
-                }
-
-                if (doc.RootElement.TryGetProperty("RawInputAccessiblePhysicalCount", out var ro))
-                {
-                    rawOpenCount = ro.GetInt32();
-                }
-
-                if (doc.RootElement.TryGetProperty("RawInputBlockedPhysicalCount", out var rb))
-                {
-                    rawBlockedCount = rb.GetInt32();
-                }
-
-                if (doc.RootElement.TryGetProperty("RawInputOtherErrorCount", out var re))
-                {
-                    rawOtherErrCount = re.GetInt32();
-                }
-            }
-            catch
-            {
-            }
-
-            var rawAccessBlocked = rawEnumCount > 0 && rawOpenCount == 0 && rawBlockedCount == rawEnumCount && rawOtherErrCount == 0;
-            var rawAccessLeak = rawOpenCount > 0 || string.Equals(scenario, "GAME_MODE_RAWINPUT_ACCESS_LEAK", StringComparison.OrdinalIgnoreCase);
-
-            var result = process.ExitCode switch
-            {
-                0 => new ExternalProbeResult(ProbeVerdict.Pass, "PASS", scenario, stdout, RawInputAccessBlocked: true, RawInputAccessLeakDetected: false),
-                1 => new ExternalProbeResult(
-                    ProbeVerdict.Fail,
-                    rawAccessLeak
-                        ? $"Fuga real detectada: RawInput permitió abrir {rawOpenCount} dispositivo(s) físico(s)."
-                        : "La sonda externa detectó visibilidad no deseada o discrepancia en XInput.",
-                    scenario,
-                    stdout,
-                    RawInputAccessBlocked: false,
-                    RawInputAccessLeakDetected: rawAccessLeak),
-                _ => new ExternalProbeResult(
-                    ProbeVerdict.Inconclusive,
-                    rawAccessBlocked
-                        ? $"RawInput enumera {rawEnumCount} nodo(s) físico(s), pero el acceso está bloqueado (Win32=5, abiertos=0). EXIT={process.ExitCode}."
-                        : $"La sonda externa devolvió resultado inconcluso (EXIT={process.ExitCode}, scenario={scenario}).",
-                    scenario,
-                    stdout,
-                    RawInputAccessBlocked: rawAccessBlocked,
-                    RawInputAccessLeakDetected: rawAccessLeak)
-            };
+            var result = ExternalProbeResultParser.Parse(process.ExitCode, stdout, stderr, expectedRoutes);
 
             _logger.Log(
                 result.Verdict == ProbeVerdict.Pass ? StructuredLogLevel.Information : StructuredLogLevel.Warning,
                 "IsolationProbe",
                 "Completed",
-                $"{result.Verdict} scenario={scenario} exit={process.ExitCode}",
+                $"{result.Verdict} scenario={result.Scenario} exit={process.ExitCode}",
                 sw.Elapsed.TotalMilliseconds,
                 result: result.Verdict.ToString(),
                 detailsJson: string.IsNullOrWhiteSpace(stdout) ? (string.IsNullOrWhiteSpace(stderr) ? null : JsonSerializer.Serialize(new { stderr })) : stdout);
@@ -867,6 +825,7 @@ public sealed class CaptureSessionService : IDisposable
             stopResult = new StopOperationResult(false, true, false, false, false, false, -1, [ex.Message], $"Error durante parada de emergencia: {ex.Message}");
         }
 
+        TryDisposeStage(() => _healthReporter.Dispose(), "HealthReporter", extraErrors);
         TryDisposeStage(() => _previewEngine.Dispose(), "PreviewEngine", extraErrors);
         TryDisposeStage(() => _realRoutingEngine.Dispose(), "RealRoutingEngine", extraErrors);
         TryDisposeStage(() => _previewSink.NeutralizeAllAsync(CancellationToken.None).GetAwaiter().GetResult(), "PreviewSink", extraErrors);
@@ -888,6 +847,115 @@ public sealed class CaptureSessionService : IDisposable
 
         LastStopResult = stopResult;
         return stopResult;
+    }
+
+    private void OnRoutingFaulted(string virtualId, string detail)
+    {
+        _logger.Log(
+            StructuredLogLevel.Critical,
+            "GameMode",
+            "RouteFaulted",
+            $"Ruta '{virtualId}' en fallo crítico tras agotar recuperación de salida virtual: {detail}",
+            virtualIdentity: virtualId,
+            result: "RecoveryRequired");
+        SetOperationalMode(OperationalMode.RecoveryRequired);
+    }
+
+    private async Task StartHealthTelemetryAsync(string modeTag)
+    {
+        try
+        {
+            using var proc = Process.GetCurrentProcess();
+            _lastHealthCpuTime = proc.TotalProcessorTime;
+            _lastHealthWallTick = Stopwatch.GetTimestamp();
+        }
+        catch
+        {
+            _lastHealthCpuTime = TimeSpan.Zero;
+            _lastHealthWallTick = Stopwatch.GetTimestamp();
+        }
+
+        var sessionTag = $"{modeTag}:{Guid.NewGuid():N}"[..Math.Min(modeTag.Length + 9, 40)];
+        await _healthReporter.StartAsync(sessionTag).ConfigureAwait(false);
+    }
+
+    private Task EmitHealthSnapshotAsync(string sessionTag, CancellationToken cancellationToken)
+    {
+        if (_disposed || !IsRealRoutingActive || cancellationToken.IsCancellationRequested)
+        {
+            return Task.CompletedTask;
+        }
+
+        var metrics = _realRoutingEngine.GetMetricsSnapshot();
+        var nowTick = Stopwatch.GetTimestamp();
+        var wallDeltaMs = _lastHealthWallTick == 0
+            ? 0
+            : (nowTick - _lastHealthWallTick) * 1000.0 / Stopwatch.Frequency;
+
+        double cpuDeltaMs;
+        double workingSetMb;
+        double privateMb;
+        int threads;
+        int handles;
+
+        using (var proc = Process.GetCurrentProcess())
+        {
+            var cpuNow = proc.TotalProcessorTime;
+            cpuDeltaMs = (cpuNow - _lastHealthCpuTime).TotalMilliseconds;
+            _lastHealthCpuTime = cpuNow;
+            _lastHealthWallTick = nowTick;
+            workingSetMb = proc.WorkingSet64 / (1024.0 * 1024.0);
+            privateMb = proc.PrivateMemorySize64 / (1024.0 * 1024.0);
+            threads = proc.Threads.Count;
+            handles = proc.HandleCount;
+        }
+
+        var payload = JsonSerializer.Serialize(new
+        {
+            healthSession = sessionTag,
+            mode = CurrentOperationalMode.ToString(),
+            activeVirtuals = _realViGEmSink.ActiveDeviceIds.Count,
+            vigemInitialized = _realViGEmSink.InitializedCount,
+            vigemSubmits = _realViGEmSink.SubmitCount,
+            vigemNeutralizes = _realViGEmSink.NeutralizeCount,
+            vigemRemoved = _realViGEmSink.RemovedCount,
+            effectiveSubmits = metrics.EffectiveSubmits,
+            skippedUnchangedSubmits = metrics.SkippedUnchangedSubmits,
+            virtualInitializations = metrics.VirtualInitializations,
+            neutralizationsSucceeded = metrics.NeutralizationsSucceeded,
+            virtualRemovalsAfterFailure = metrics.VirtualRemovalsAfterFailure,
+            submitErrors = metrics.SubmitErrors,
+            giCallbacks = _gameInputSource.CallbackReadingCount,
+            giDisconnects = _gameInputSource.DisconnectCount,
+            giReconnects = _gameInputSource.ReconnectCount,
+            cycleHz = Math.Round(metrics.CycleFrequencyHz, 1),
+            cycles = metrics.ProcessedCycles,
+            frames = metrics.ProcessedFrames,
+            drops = metrics.DroppedEvents,
+            errors = metrics.ErrorCount,
+            retries = metrics.RetryCount,
+            neutralizeFailures = metrics.NeutralizeFailures,
+            telemetryErrors = _healthReporter.ErrorCount,
+            sinkP95Ms = Math.Round(metrics.SinkSubmit.P95Ms, 3),
+            totalP95Ms = Math.Round(metrics.TotalInternal.P95Ms, 3),
+            totalP99Ms = Math.Round(metrics.TotalInternal.P99Ms, 3),
+            workingSetMb = Math.Round(workingSetMb, 1),
+            privateMemoryMb = Math.Round(privateMb, 1),
+            threadCount = threads,
+            handleCount = handles,
+            cpuDeltaMs = Math.Round(cpuDeltaMs, 1),
+            wallDeltaMs = Math.Round(wallDeltaMs, 1)
+        });
+
+        _logger.Log(
+            StructuredLogLevel.Information,
+            "Diagnostics",
+            "HealthSnapshot",
+            $"session={sessionTag} mode={CurrentOperationalMode} hz={metrics.CycleFrequencyHz:F1} effSub={metrics.EffectiveSubmits} skipSub={metrics.SkippedUnchangedSubmits} init={metrics.VirtualInitializations} neut={metrics.NeutralizationsSucceeded} ws={workingSetMb:F1}MB priv={privateMb:F1}MB thr={threads} hnd={handles} err={metrics.ErrorCount} drop={metrics.DroppedEvents}",
+            result: "OK",
+            detailsJson: payload);
+
+        return Task.CompletedTask;
     }
 
     private static void TryDisposeStage(Action action, string stageName, List<string> errors)

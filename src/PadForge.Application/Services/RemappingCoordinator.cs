@@ -19,13 +19,17 @@ public sealed class RemappingCoordinator
     private readonly EngineMetrics? _metrics;
     private readonly IStructuredLogger _logger;
     private readonly Func<IReadOnlyList<string>>? _xinputTraceReader;
+    private readonly Action<string, string>? _onRouteFaulted;
     private readonly ConcurrentDictionary<string, MappingProfile> _profiles = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _ownedVirtualDeviceKeys = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, GamepadState> _lastLoggedInputByKey = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _activeVirtualDeviceIds = new(StringComparer.Ordinal);
     private readonly HashSet<string> _neutralizedVirtualDeviceIds = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _faultedVirtualDeviceIds = new(StringComparer.Ordinal);
     private readonly HashSet<string> _faultedPhysicalKeys = new(StringComparer.Ordinal);
     private readonly Dictionary<string, int> _neutralizeAttempts = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, long> _virtualGenerationById = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, SubmittedStateEntry> _lastSubmittedStateByVirtualId = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _processGate = new(1, 1);
     private HashSet<string>? _allowedPhysicalKeys;
     private readonly object _filterGate = new();
@@ -37,7 +41,8 @@ public sealed class RemappingCoordinator
         IVirtualGamepadSink virtualSink,
         EngineMetrics? metrics = null,
         IStructuredLogger? logger = null,
-        Func<IReadOnlyList<string>>? xinputTraceReader = null)
+        Func<IReadOnlyList<string>>? xinputTraceReader = null,
+        Action<string, string>? onRouteFaulted = null)
     {
         _captureSource = captureSource;
         _identityResolver = identityResolver;
@@ -46,6 +51,7 @@ public sealed class RemappingCoordinator
         _metrics = metrics;
         _logger = logger ?? NullStructuredLogger.Instance;
         _xinputTraceReader = xinputTraceReader;
+        _onRouteFaulted = onRouteFaulted;
     }
 
     public IReadOnlyList<string> ActiveVirtualDeviceIds
@@ -55,6 +61,17 @@ public sealed class RemappingCoordinator
             lock (_filterGate)
             {
                 return _activeVirtualDeviceIds.ToArray();
+            }
+        }
+    }
+
+    public IReadOnlyList<string> FaultedVirtualDeviceIds
+    {
+        get
+        {
+            lock (_filterGate)
+            {
+                return _faultedVirtualDeviceIds.ToArray();
             }
         }
     }
@@ -99,6 +116,19 @@ public sealed class RemappingCoordinator
         lock (_filterGate)
         {
             _allowedPhysicalKeys = null;
+        }
+    }
+
+    public void NotifyVirtualRecreated(string virtualId)
+    {
+        lock (_filterGate)
+        {
+            var nextGen = GetNextVirtualGeneration(virtualId);
+            _virtualGenerationById[virtualId] = nextGen;
+            _lastSubmittedStateByVirtualId.Remove(virtualId);
+            _neutralizedVirtualDeviceIds.Remove(virtualId);
+            _neutralizeAttempts.Remove(virtualId);
+            _faultedVirtualDeviceIds.Remove(virtualId);
         }
     }
 
@@ -160,18 +190,24 @@ public sealed class RemappingCoordinator
 
                 if (!frame.IsConnected || frame.ReadStatus == CaptureReadStatus.Disconnected)
                 {
-                    await TryNeutralizeTransactionallyAsync(virtualId, cancellationToken).ConfigureAwait(false);
+                    var outcome = await TryNeutralizeOrRemoveAsync(virtualId, cancellationToken).ConfigureAwait(false);
                     _faultedPhysicalKeys.Remove(identity.PersistentKey);
-                    var disconnectedSnapshot = new DevicePipelineSnapshot(
+                    var status = outcome switch
+                    {
+                        NeutralizeOutcome.Succeeded => DeviceProcessingStatus.DisconnectedNeutralized,
+                        NeutralizeOutcome.RemovedAfterFailure => DeviceProcessingStatus.NeutralizeFailedRemoved,
+                        NeutralizeOutcome.Faulted => DeviceProcessingStatus.NeutralizeFaulted,
+                        _ => DeviceProcessingStatus.NeutralizeFaulted
+                    };
+                    snapshots.Add(new DevicePipelineSnapshot(
                         identity,
                         GamepadState.Neutral,
                         GamepadState.Neutral,
                         false,
-                        DeviceProcessingStatus.DisconnectedNeutralized,
+                        status,
                         GetAssignedProfileId(identity.PersistentKey),
                         frame.TimestampTicks,
-                        frame.Descriptor);
-                    snapshots.Add(disconnectedSnapshot);
+                        frame.Descriptor));
                     continue;
                 }
 
@@ -179,17 +215,22 @@ public sealed class RemappingCoordinator
                 {
                     _metrics?.RecordError(frame.DiagnosticError ?? $"Persistent read error (0x{frame.ErrorHResult:X8})");
                     _faultedPhysicalKeys.Add(identity.PersistentKey);
-                    await TryNeutralizeTransactionallyAsync(virtualId, cancellationToken).ConfigureAwait(false);
-                    var errorSnapshot = new DevicePipelineSnapshot(
+                    var outcome = await TryNeutralizeOrRemoveAsync(virtualId, cancellationToken).ConfigureAwait(false);
+                    var status = outcome switch
+                    {
+                        NeutralizeOutcome.Succeeded => DeviceProcessingStatus.ErrorNeutralized,
+                        NeutralizeOutcome.RemovedAfterFailure => DeviceProcessingStatus.NeutralizeFailedRemoved,
+                        _ => DeviceProcessingStatus.NeutralizeFaulted
+                    };
+                    snapshots.Add(new DevicePipelineSnapshot(
                         identity,
                         GamepadState.Neutral,
                         GamepadState.Neutral,
                         true,
-                        DeviceProcessingStatus.ErrorNeutralized,
+                        status,
                         GetAssignedProfileId(identity.PersistentKey),
                         frame.TimestampTicks,
-                        frame.Descriptor);
-                    snapshots.Add(errorSnapshot);
+                        frame.Descriptor));
                     continue;
                 }
 
@@ -198,7 +239,7 @@ public sealed class RemappingCoordinator
                     _metrics?.RecordError(frame.DiagnosticError ?? $"Transient read error (0x{frame.ErrorHResult:X8})");
                     var heldProfileId = GetAssignedProfileId(identity.PersistentKey);
                     var heldState = _faultedPhysicalKeys.Contains(identity.PersistentKey) ? GamepadState.Neutral : frame.State;
-                    var heldSnapshot = new DevicePipelineSnapshot(
+                    snapshots.Add(new DevicePipelineSnapshot(
                         identity,
                         heldState,
                         heldState,
@@ -206,24 +247,28 @@ public sealed class RemappingCoordinator
                         DeviceProcessingStatus.TransientErrorHeld,
                         heldProfileId,
                         frame.TimestampTicks,
-                        frame.Descriptor);
-                    snapshots.Add(heldSnapshot);
+                        frame.Descriptor));
                     continue;
                 }
 
                 if (_faultedPhysicalKeys.Contains(identity.PersistentKey) && frame.ReadStatus == CaptureReadStatus.Idle)
                 {
-                    await TryNeutralizeTransactionallyAsync(virtualId, cancellationToken).ConfigureAwait(false);
-                    var waitingSnapshot = new DevicePipelineSnapshot(
+                    var outcome = await TryNeutralizeOrRemoveAsync(virtualId, cancellationToken).ConfigureAwait(false);
+                    var status = outcome switch
+                    {
+                        NeutralizeOutcome.Succeeded => DeviceProcessingStatus.ErrorNeutralized,
+                        NeutralizeOutcome.RemovedAfterFailure => DeviceProcessingStatus.NeutralizeFailedRemoved,
+                        _ => DeviceProcessingStatus.NeutralizeFaulted
+                    };
+                    snapshots.Add(new DevicePipelineSnapshot(
                         identity,
                         GamepadState.Neutral,
                         GamepadState.Neutral,
                         true,
-                        DeviceProcessingStatus.ErrorNeutralized,
+                        status,
                         GetAssignedProfileId(identity.PersistentKey),
                         frame.TimestampTicks,
-                        frame.Descriptor);
-                    snapshots.Add(waitingSnapshot);
+                        frame.Descriptor));
                     continue;
                 }
 
@@ -232,52 +277,120 @@ public sealed class RemappingCoordinator
                     _faultedPhysicalKeys.Remove(identity.PersistentKey);
                 }
 
-                var wasActive = _activeVirtualDeviceIds.Contains(virtualId);
+                if (_faultedVirtualDeviceIds.Contains(virtualId))
+                {
+                    snapshots.Add(new DevicePipelineSnapshot(
+                        identity,
+                        frame.State,
+                        GamepadState.Neutral,
+                        true,
+                        DeviceProcessingStatus.NeutralizeFaulted,
+                        GetAssignedProfileId(identity.PersistentKey),
+                        frame.TimestampTicks,
+                        frame.Descriptor));
+                    continue;
+                }
+
+                var activeProfile = _profiles.TryGetValue(identity.PersistentKey, out var configured)
+                    ? configured
+                    : MappingProfile.Identity("identity", "Passthrough", identity.PersistentKey);
+
+                long currentVirtualGen;
+                bool wasActive;
+                lock (_filterGate)
+                {
+                    wasActive = _activeVirtualDeviceIds.Contains(virtualId);
+                }
+
                 if (!wasActive)
                 {
                     await _virtualSink.EnsureCreatedAsync(virtualId, cancellationToken).ConfigureAwait(false);
+                    _metrics?.RecordVirtualInitialization();
                     lock (_filterGate)
                     {
                         _activeVirtualDeviceIds.Add(virtualId);
+                        currentVirtualGen = GetNextVirtualGeneration(virtualId);
+                        _virtualGenerationById[virtualId] = currentVirtualGen;
+                        _lastSubmittedStateByVirtualId.Remove(virtualId);
+                    }
+                }
+                else
+                {
+                    lock (_filterGate)
+                    {
+                        currentVirtualGen = _virtualGenerationById.TryGetValue(virtualId, out var g) ? g : 1;
                     }
                 }
 
                 _neutralizedVirtualDeviceIds.Remove(virtualId);
                 _neutralizeAttempts.Remove(virtualId);
 
-                var activeProfile = _profiles.TryGetValue(identity.PersistentKey, out var configured)
-                    ? configured
-                    : MappingProfile.Identity("identity", "Passthrough", identity.PersistentKey);
-
                 var profStart = Stopwatch.GetTimestamp();
                 var mapped = _mappingEngine.Apply(frame.State, activeProfile);
                 var profEnd = Stopwatch.GetTimestamp();
                 profileMs += (profEnd - profStart) * TicksToMs;
 
-                var subStart = Stopwatch.GetTimestamp();
-                var submitResult = "OK";
-                try
+                var submitResult = "SkippedUnchanged";
+                double singleSubmitMs = 0;
+                bool shouldSubmit;
+                lock (_filterGate)
                 {
-                    await _virtualSink.SubmitAsync(virtualId, mapped, cancellationToken).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    submitResult = $"Error:{ex.Message}";
-                    _logger.Log(
-                        StructuredLogLevel.Error,
-                        "Remapping",
-                        "SubmitReportFailed",
-                        $"Error enviando reporte a '{virtualId}': {ex.Message}",
-                        physicalIdentity: identity.PersistentKey,
-                        virtualIdentity: virtualId,
-                        profileId: activeProfile.ProfileId,
-                        result: submitResult);
-                    throw;
+                    shouldSubmit = !_lastSubmittedStateByVirtualId.TryGetValue(virtualId, out var lastSubmitted)
+                        || lastSubmitted.VirtualGeneration != currentVirtualGen
+                        || lastSubmitted.State != mapped;
                 }
 
-                var subEnd = Stopwatch.GetTimestamp();
-                var singleSubmitMs = (subEnd - subStart) * TicksToMs;
-                submitMs += singleSubmitMs;
+                if (shouldSubmit)
+                {
+                    var subStart = Stopwatch.GetTimestamp();
+                    try
+                    {
+                        await _virtualSink.SubmitAsync(virtualId, mapped, cancellationToken).ConfigureAwait(false);
+                        lock (_filterGate)
+                        {
+                            _lastSubmittedStateByVirtualId[virtualId] = new SubmittedStateEntry(currentVirtualGen, mapped);
+                        }
+
+                        _metrics?.RecordEffectiveSubmit();
+                        submitResult = "OK";
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        submitResult = $"Error:{ex.Message}";
+                        _metrics?.RecordSubmitError($"Submit '{virtualId}' failed: {ex.Message}");
+                        _logger.Log(
+                            StructuredLogLevel.Error,
+                            "Remapping",
+                            "SubmitReportFailed",
+                            $"Error enviando reporte a '{virtualId}': {ex.Message}",
+                            physicalIdentity: identity.PersistentKey,
+                            virtualIdentity: virtualId,
+                            profileId: activeProfile.ProfileId,
+                            result: submitResult);
+                        snapshots.Add(new DevicePipelineSnapshot(
+                            identity,
+                            frame.State,
+                            mapped,
+                            true,
+                            DeviceProcessingStatus.SubmitFailed,
+                            activeProfile.ProfileId,
+                            frame.TimestampTicks,
+                            frame.Descriptor));
+                        continue;
+                    }
+
+                    var subEnd = Stopwatch.GetTimestamp();
+                    singleSubmitMs = (subEnd - subStart) * TicksToMs;
+                    submitMs += singleSubmitMs;
+                }
+                else
+                {
+                    _metrics?.RecordSkippedUnchangedSubmit();
+                }
 
                 if (_logger.IsRemapTraceEnabled)
                 {
@@ -307,7 +420,7 @@ public sealed class RemappingCoordinator
                     }
                 }
 
-                var mappedSnapshot = new DevicePipelineSnapshot(
+                snapshots.Add(new DevicePipelineSnapshot(
                     identity,
                     frame.State,
                     mapped,
@@ -315,8 +428,7 @@ public sealed class RemappingCoordinator
                     DeviceProcessingStatus.Mapped,
                     activeProfile.ProfileId,
                     frame.TimestampTicks,
-                    frame.Descriptor);
-                snapshots.Add(mappedSnapshot);
+                    frame.Descriptor));
             }
 
             foreach (var virtualId in ActiveVirtualDeviceIds)
@@ -327,7 +439,7 @@ public sealed class RemappingCoordinator
 
                 if (!seenPhysicalKeys.Contains(physicalKey))
                 {
-                    await TryNeutralizeTransactionallyAsync(virtualId, cancellationToken).ConfigureAwait(false);
+                    await TryNeutralizeOrRemoveAsync(virtualId, cancellationToken).ConfigureAwait(false);
                 }
             }
 
@@ -358,16 +470,22 @@ public sealed class RemappingCoordinator
             if (ids.Count == 0)
             {
                 await _virtualSink.NeutralizeAllAsync(cancellationToken).ConfigureAwait(false);
+                lock (_filterGate)
+                {
+                    _lastSubmittedStateByVirtualId.Clear();
+                }
+
+                _metrics?.RecordNeutralizationSucceeded();
                 return;
             }
 
             Exception? lastException = null;
             foreach (var virtualId in ids)
             {
-                var succeeded = await TryNeutralizeTransactionallyAsync(virtualId, cancellationToken, throwOnCancel: true).ConfigureAwait(false);
-                if (!succeeded && lastException is null)
+                var outcome = await TryNeutralizeOrRemoveAsync(virtualId, cancellationToken, throwOnCancel: true).ConfigureAwait(false);
+                if (outcome != NeutralizeOutcome.Succeeded && lastException is null)
                 {
-                    lastException = new InvalidOperationException($"Failed to neutralize '{virtualId}'.");
+                    lastException = new InvalidOperationException($"Failed to neutralize '{virtualId}' (outcome={outcome}).");
                 }
             }
 
@@ -388,25 +506,35 @@ public sealed class RemappingCoordinator
         {
             _activeVirtualDeviceIds.Clear();
             _neutralizedVirtualDeviceIds.Clear();
+            _faultedVirtualDeviceIds.Clear();
             _neutralizeAttempts.Clear();
             _faultedPhysicalKeys.Clear();
+            _lastSubmittedStateByVirtualId.Clear();
         }
     }
 
-    private async Task<bool> TryNeutralizeTransactionallyAsync(
+    private async Task<NeutralizeOutcome> TryNeutralizeOrRemoveAsync(
         string virtualId,
         CancellationToken cancellationToken,
         bool throwOnCancel = false)
     {
-        if (!_activeVirtualDeviceIds.Contains(virtualId) || _neutralizedVirtualDeviceIds.Contains(virtualId))
+        lock (_filterGate)
         {
-            return true;
+            if (!_activeVirtualDeviceIds.Contains(virtualId) || _neutralizedVirtualDeviceIds.Contains(virtualId))
+            {
+                return NeutralizeOutcome.Succeeded;
+            }
+
+            if (_faultedVirtualDeviceIds.Contains(virtualId))
+            {
+                return NeutralizeOutcome.Faulted;
+            }
         }
 
         _neutralizeAttempts.TryGetValue(virtualId, out var attempts);
         if (attempts >= MaxNeutralizeRetries)
         {
-            return false;
+            return await TryControlledRemoveAfterFailureAsync(virtualId, cancellationToken, throwOnCancel).ConfigureAwait(false);
         }
 
         try
@@ -417,9 +545,15 @@ public sealed class RemappingCoordinator
             }
 
             await _virtualSink.NeutralizeAsync(virtualId, cancellationToken).ConfigureAwait(false);
-            _neutralizedVirtualDeviceIds.Add(virtualId);
-            _neutralizeAttempts.Remove(virtualId);
-            return true;
+            lock (_filterGate)
+            {
+                _neutralizedVirtualDeviceIds.Add(virtualId);
+                _neutralizeAttempts.Remove(virtualId);
+                _lastSubmittedStateByVirtualId.Remove(virtualId);
+            }
+
+            _metrics?.RecordNeutralizationSucceeded();
+            return NeutralizeOutcome.Succeeded;
         }
         catch (OperationCanceledException)
         {
@@ -428,22 +562,89 @@ public sealed class RemappingCoordinator
                 throw;
             }
 
-            return false;
+            return NeutralizeOutcome.RetryPending;
         }
         catch (Exception ex)
         {
-            _neutralizeAttempts[virtualId] = attempts + 1;
-            _metrics?.RecordNeutralizeFailure($"Neutralize '{virtualId}' attempt {attempts + 1} failed: {ex.Message}");
+            var nextAttempts = attempts + 1;
+            _neutralizeAttempts[virtualId] = nextAttempts;
+            _metrics?.RecordNeutralizeFailure($"Neutralize '{virtualId}' attempt {nextAttempts} failed: {ex.Message}");
             _logger.Log(
                 StructuredLogLevel.Error,
                 "Remapping",
                 "NeutralizeFailed",
-                $"Neutralización fallida para '{virtualId}' (intento {attempts + 1}): {ex.Message}",
+                $"Neutralización fallida para '{virtualId}' (intento {nextAttempts}): {ex.Message}",
                 virtualIdentity: virtualId,
                 result: "Failed");
-            return false;
+
+            if (nextAttempts >= MaxNeutralizeRetries)
+            {
+                return await TryControlledRemoveAfterFailureAsync(virtualId, cancellationToken, throwOnCancel).ConfigureAwait(false);
+            }
+
+            return NeutralizeOutcome.RetryPending;
         }
     }
+
+    private async Task<NeutralizeOutcome> TryControlledRemoveAfterFailureAsync(
+        string virtualId,
+        CancellationToken cancellationToken,
+        bool throwOnCancel)
+    {
+        try
+        {
+            await _virtualSink.RemoveAsync(virtualId, cancellationToken).ConfigureAwait(false);
+            lock (_filterGate)
+            {
+                _activeVirtualDeviceIds.Remove(virtualId);
+                _neutralizedVirtualDeviceIds.Remove(virtualId);
+                _neutralizeAttempts.Remove(virtualId);
+                _lastSubmittedStateByVirtualId.Remove(virtualId);
+                _virtualGenerationById[virtualId] = GetNextVirtualGeneration(virtualId);
+            }
+
+            _metrics?.RecordVirtualRemovalAfterFailure();
+            _logger.Log(
+                StructuredLogLevel.Warning,
+                "Remapping",
+                "VirtualRemovedAfterNeutralizeFailure",
+                $"Salida virtual '{virtualId}' desconectada de forma controlada tras {MaxNeutralizeRetries} fallos de neutralización.",
+                virtualIdentity: virtualId,
+                result: "RemovedAfterFailure");
+            return NeutralizeOutcome.RemovedAfterFailure;
+        }
+        catch (OperationCanceledException)
+        {
+            if (throwOnCancel)
+            {
+                throw;
+            }
+
+            return NeutralizeOutcome.Faulted;
+        }
+        catch (Exception ex)
+        {
+            lock (_filterGate)
+            {
+                _faultedVirtualDeviceIds.Add(virtualId);
+            }
+
+            var detail = $"No se pudo neutralizar ni eliminar '{virtualId}': {ex.Message}";
+            _metrics?.RecordNeutralizeFailure(detail);
+            _logger.Log(
+                StructuredLogLevel.Critical,
+                "Remapping",
+                "VirtualRemovalFailed",
+                detail,
+                virtualIdentity: virtualId,
+                result: "Faulted");
+            _onRouteFaulted?.Invoke(virtualId, detail);
+            return NeutralizeOutcome.Faulted;
+        }
+    }
+
+    private long GetNextVirtualGeneration(string virtualId) =>
+        _virtualGenerationById.TryGetValue(virtualId, out var current) ? current + 1 : 1;
 
     private bool IsOwnedVirtual(DeviceIdentity identity, DeviceDescriptor descriptor)
     {
@@ -469,4 +670,14 @@ public sealed class RemappingCoordinator
         _profiles.TryGetValue(persistentKey, out var profile) ? profile.ProfileId : null;
 
     public static string ToVirtualDeviceId(string persistentKey) => $"virtual:{persistentKey}";
+
+    private readonly record struct SubmittedStateEntry(long VirtualGeneration, GamepadState State);
+
+    private enum NeutralizeOutcome
+    {
+        Succeeded = 0,
+        RetryPending = 1,
+        RemovedAfterFailure = 2,
+        Faulted = 3
+    }
 }

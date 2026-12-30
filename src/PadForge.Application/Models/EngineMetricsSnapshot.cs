@@ -24,7 +24,13 @@ public sealed record EngineMetricsSnapshot(
     DurationMetricsSnapshot ProfileProcess,
     DurationMetricsSnapshot SinkSubmit,
     DurationMetricsSnapshot TotalInternal,
-    string? LastError)
+    string? LastError,
+    long EffectiveSubmits = 0,
+    long SkippedUnchangedSubmits = 0,
+    long VirtualInitializations = 0,
+    long NeutralizationsSucceeded = 0,
+    long VirtualRemovalsAfterFailure = 0,
+    long SubmitErrors = 0)
 {
     public static EngineMetricsSnapshot Empty => new(
         EngineLifecycleState.Stopped,

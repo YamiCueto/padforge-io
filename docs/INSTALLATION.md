@@ -1,4 +1,4 @@
-# Guía de instalación — PADFORGE v1.0.0-beta.1
+# Guía de instalación — PADFORGE v1.0.0-beta.2
 
 ## Requisitos del sistema
 
@@ -17,7 +17,7 @@ PADFORGE **no instala ni desinstala controladores del sistema**. Antes de usar e
 
 ## Advertencia de firma digital (SmartScreen)
 
-La versión `1.0.0-beta.1` **no está firmada con certificado Authenticode**. Windows SmartScreen puede mostrar *"Windows protegió su PC"*. Comprueba siempre el hash `SHA-256` en `SHA256SUMS.txt` antes de ejecutar el instalador. **No** desactives SmartScreen ni Windows Defender.
+La versión `1.0.0-beta.2` **no está firmada con certificado Authenticode**. Windows SmartScreen puede mostrar *"Windows protegió su PC"*. Comprueba siempre el hash `SHA-256` en `SHA256SUMS.txt` antes de ejecutar el instalador. **No** desactives SmartScreen ni Windows Defender.
 
 ## Rutas utilizadas
 

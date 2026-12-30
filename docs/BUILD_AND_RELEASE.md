@@ -4,9 +4,9 @@
 
 La versión se define en [Directory.Build.props](file:///c:/Users/YAMI/projects/padforge-io/Directory.Build.props):
 
-- `Version`: `1.0.0-beta.1`
+- `Version`: `1.0.0-beta.2`
 - `AssemblyVersion` / `FileVersion`: `1.0.0.0`
-- `InformationalVersion`: `1.0.0-beta.1`
+- `InformationalVersion`: `1.0.0-beta.2`
 
 ## 1. Compilar y probar
 
@@ -19,10 +19,10 @@ dotnet test PadForge.slnx --configuration Release --no-build
 ## 2. Publicar fuera del repositorio (self-contained `win-x64`)
 
 ```powershell
-.\scripts\Publish-Release.ps1 -Version "1.0.0-beta.1" -CreatePortableZip
+.\scripts\Publish-Release.ps1 -Version "1.0.0-beta.2" -CreatePortableZip
 ```
 
-Por defecto publica en `%TEMP%\padforge-release-1.0.0-beta.1\publish\win-x64` y deposita artefactos (`PADFORGE-Portable-1.0.0-beta.1-x64.zip`, `SHA256SUMS.txt` y `release-manifest.json`) en `%TEMP%\padforge-release-1.0.0-beta.1\artifacts`.
+Por defecto publica en `%TEMP%\padforge-release-1.0.0-beta.2\publish\win-x64` y deposita artefactos (`PADFORGE-Portable-1.0.0-beta.2-x64.zip`, `SHA256SUMS.txt` y `release-manifest.json`) en `%TEMP%\padforge-release-1.0.0-beta.2\artifacts`.
 
 El script:
 - Publica sin trimming (`PublishTrimmed=false`) y sin single-file (`PublishSingleFile=false`).
@@ -35,8 +35,8 @@ El script:
 Requiere **Inno Setup 6** (`ISCC.exe`, p. ej. `6.7.3`):
 
 ```powershell
-.\scripts\Build-Installer.ps1 -Version "1.0.0-beta.1"
+.\scripts\Build-Installer.ps1 -Version "1.0.0-beta.2"
 ```
 
-Genera `PADFORGE-Setup-1.0.0-beta.1-x64.exe` y actualiza `SHA256SUMS.txt` y `release-manifest.json`.
+Genera `PADFORGE-Setup-1.0.0-beta.2-x64.exe` y actualiza `SHA256SUMS.txt` y `release-manifest.json`.
 *(No firma el ejecutable automáticamente; `authenticodeSigned: false` en el manifiesto.)*

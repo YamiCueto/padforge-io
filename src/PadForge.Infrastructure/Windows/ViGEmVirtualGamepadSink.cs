@@ -15,9 +15,18 @@ public sealed class ViGEmVirtualGamepadSink : IVirtualGamepadSink, IDisposable
     private readonly Queue<VirtualSinkLifecycleEvent> _events = new();
     private ViGEmClient? _client;
     private long _submitCount;
+    private long _initializedCount;
+    private long _neutralizeCount;
+    private long _removedCount;
     private bool _disposed;
 
     public long SubmitCount => Interlocked.Read(ref _submitCount);
+
+    public long InitializedCount => Interlocked.Read(ref _initializedCount);
+
+    public long NeutralizeCount => Interlocked.Read(ref _neutralizeCount);
+
+    public long RemovedCount => Interlocked.Read(ref _removedCount);
 
     public IReadOnlyList<string> ActiveDeviceIds
     {
@@ -77,6 +86,7 @@ public sealed class ViGEmVirtualGamepadSink : IVirtualGamepadSink, IDisposable
             }
 
             _controllers[logicalDeviceId] = controller;
+            Interlocked.Increment(ref _initializedCount);
             RecordEvent(logicalDeviceId, "Created", "Xbox 360 virtual controller connected and neutralized.");
         }
 
@@ -117,6 +127,7 @@ public sealed class ViGEmVirtualGamepadSink : IVirtualGamepadSink, IDisposable
 
             ViGEmReportMapper.ApplyToController(controller, GamepadState.Neutral);
             controller.SubmitReport();
+            Interlocked.Increment(ref _neutralizeCount);
             RecordEvent(logicalDeviceId, "Neutralized", "Output reset to neutral state.");
         }
 
@@ -138,6 +149,7 @@ public sealed class ViGEmVirtualGamepadSink : IVirtualGamepadSink, IDisposable
             {
                 ViGEmReportMapper.ApplyToController(pair.Value, GamepadState.Neutral);
                 pair.Value.SubmitReport();
+                Interlocked.Increment(ref _neutralizeCount);
                 RecordEvent(pair.Key, "Neutralized", "Output reset to neutral state.");
             }
         }
@@ -157,6 +169,7 @@ public sealed class ViGEmVirtualGamepadSink : IVirtualGamepadSink, IDisposable
             }
 
             SafeDisconnect(logicalDeviceId, controller);
+            Interlocked.Increment(ref _removedCount);
         }
 
         return Task.CompletedTask;
@@ -176,6 +189,7 @@ public sealed class ViGEmVirtualGamepadSink : IVirtualGamepadSink, IDisposable
             foreach (var pair in _controllers)
             {
                 SafeDisconnect(pair.Key, pair.Value);
+                Interlocked.Increment(ref _removedCount);
             }
 
             _controllers.Clear();
@@ -198,6 +212,7 @@ public sealed class ViGEmVirtualGamepadSink : IVirtualGamepadSink, IDisposable
             foreach (var pair in _controllers)
             {
                 SafeDisconnect(pair.Key, pair.Value);
+                Interlocked.Increment(ref _removedCount);
             }
 
             _controllers.Clear();

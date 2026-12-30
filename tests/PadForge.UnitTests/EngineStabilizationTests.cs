@@ -244,6 +244,107 @@ public sealed class EngineStabilizationTests
     }
 
     [Fact]
+    public async Task RemappingCoordinator_SkipsRedundantSubmitWhenStateUnchanged()
+    {
+        var source = new ScriptedCaptureSource();
+        var sink = new RecordingVirtualSink();
+        var coordinator = new RemappingCoordinator(source, new PnPDeviceIdentityResolver(), new DeterministicMappingEngine(), sink);
+
+        source.NextFrames = [new DeviceCaptureFrame(PhysicalPad1, GamepadState.Neutral, true, Stopwatch.GetTimestamp(), CaptureReadStatus.Idle)];
+        for (var i = 0; i < 10; i++)
+        {
+            await coordinator.ProcessOnceAsync(CancellationToken.None);
+        }
+
+        Assert.Single(sink.SubmittedStates);
+
+        var pressedA = new GamepadState(GamepadButtons.A, new TriggerState(128, 0), ThumbstickState.Neutral);
+        source.NextFrames = [new DeviceCaptureFrame(PhysicalPad1, pressedA, true, Stopwatch.GetTimestamp(), CaptureReadStatus.Valid)];
+        for (var i = 0; i < 10; i++)
+        {
+            await coordinator.ProcessOnceAsync(CancellationToken.None);
+        }
+
+        Assert.Equal(2, sink.SubmittedStates.Count);
+
+        var pressedB = new GamepadState(GamepadButtons.B, TriggerState.Neutral, ThumbstickState.Neutral);
+        source.NextFrames = [new DeviceCaptureFrame(PhysicalPad1, pressedB, true, Stopwatch.GetTimestamp(), CaptureReadStatus.Valid)];
+        await coordinator.ProcessOnceAsync(CancellationToken.None);
+        Assert.Equal(3, sink.SubmittedStates.Count);
+
+        await coordinator.NeutralizeAllAsync(CancellationToken.None);
+        Assert.Equal(1, sink.NeutralizeCalls);
+
+        await coordinator.ProcessOnceAsync(CancellationToken.None);
+        Assert.Equal(4, sink.SubmittedStates.Count);
+        Assert.Equal(GamepadButtons.B, sink.SubmittedStates[^1].State.Buttons);
+    }
+
+    [Fact]
+    public async Task RemappingCoordinator_RetriesSubmitAfterTransientSubmitFailure()
+    {
+        var source = new ScriptedCaptureSource();
+        var sink = new RecordingVirtualSink { SubmitFailuresRemaining = 1 };
+        var metrics = new EngineMetrics();
+        var coordinator = new RemappingCoordinator(source, new PnPDeviceIdentityResolver(), new DeterministicMappingEngine(), sink, metrics);
+        var pressedX = new GamepadState(GamepadButtons.X, TriggerState.Neutral, ThumbstickState.Neutral);
+
+        source.NextFrames = [new DeviceCaptureFrame(PhysicalPad1, pressedX, true, Stopwatch.GetTimestamp(), CaptureReadStatus.Valid)];
+
+        var first = await coordinator.ProcessOnceAsync(CancellationToken.None);
+        Assert.Equal(DeviceProcessingStatus.SubmitFailed, first[0].Status);
+        Assert.Empty(sink.SubmittedStates);
+
+        var second = await coordinator.ProcessOnceAsync(CancellationToken.None);
+        Assert.Equal(DeviceProcessingStatus.Mapped, second[0].Status);
+        Assert.Single(sink.SubmittedStates);
+        Assert.Equal(GamepadButtons.X, sink.SubmittedStates[0].State.Buttons);
+        var snap = metrics.GetSnapshot(EngineLifecycleState.Running);
+        Assert.Equal(1, snap.SubmitErrors);
+        Assert.Equal(1, snap.EffectiveSubmits);
+    }
+
+    [Fact]
+    public async Task RemappingCoordinator_TwoPadsDeduplicateIndependently()
+    {
+        var source = new ScriptedCaptureSource();
+        var sink = new RecordingVirtualSink();
+        var resolver = new PnPDeviceIdentityResolver();
+        var coordinator = new RemappingCoordinator(source, resolver, new DeterministicMappingEngine(), sink);
+
+        var state1 = new GamepadState(GamepadButtons.None, TriggerState.Neutral, ThumbstickState.Neutral);
+        var state2A = new GamepadState(GamepadButtons.A, TriggerState.Neutral, ThumbstickState.Neutral);
+        var state2B = new GamepadState(GamepadButtons.B, TriggerState.Neutral, ThumbstickState.Neutral);
+
+        source.NextFrames =
+        [
+            new DeviceCaptureFrame(PhysicalPad1, state1, true, 1),
+            new DeviceCaptureFrame(PhysicalPad2, state1, true, 1)
+        ];
+        await coordinator.ProcessOnceAsync(CancellationToken.None);
+
+        source.NextFrames =
+        [
+            new DeviceCaptureFrame(PhysicalPad1, state1, true, 2),
+            new DeviceCaptureFrame(PhysicalPad2, state2A, true, 2)
+        ];
+        await coordinator.ProcessOnceAsync(CancellationToken.None);
+
+        source.NextFrames =
+        [
+            new DeviceCaptureFrame(PhysicalPad1, state1, true, 3),
+            new DeviceCaptureFrame(PhysicalPad2, state2B, true, 3)
+        ];
+        await coordinator.ProcessOnceAsync(CancellationToken.None);
+
+        var id1 = RemappingCoordinator.ToVirtualDeviceId(resolver.Resolve(PhysicalPad1).PersistentKey);
+        var id2 = RemappingCoordinator.ToVirtualDeviceId(resolver.Resolve(PhysicalPad2).PersistentKey);
+
+        Assert.Equal(1, sink.SubmittedStates.Count(s => s.Id == id1));
+        Assert.Equal(3, sink.SubmittedStates.Count(s => s.Id == id2));
+    }
+
+    [Fact]
     public void SnapshotPublisher_ReplacesImmutableArraySafely()
     {
         var publisher = new SnapshotPublisher();
@@ -276,6 +377,8 @@ public sealed class EngineStabilizationTests
 
         public int NeutralizeFailuresRemaining { get; set; }
 
+        public int SubmitFailuresRemaining { get; set; }
+
         public bool ThrowCancellationOnNeutralize { get; set; }
 
         public int NeutralizeAttempts { get; private set; }
@@ -286,6 +389,12 @@ public sealed class EngineStabilizationTests
 
         public Task SubmitAsync(string logicalDeviceId, GamepadState state, CancellationToken cancellationToken)
         {
+            if (SubmitFailuresRemaining > 0)
+            {
+                SubmitFailuresRemaining--;
+                throw new InvalidOperationException("Simulated submit fault");
+            }
+
             SubmittedStates.Add((logicalDeviceId, state));
             return Task.CompletedTask;
         }

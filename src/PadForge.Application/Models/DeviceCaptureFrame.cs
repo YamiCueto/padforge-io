@@ -9,4 +9,5 @@ public sealed record DeviceCaptureFrame(
     long TimestampTicks,
     CaptureReadStatus ReadStatus = CaptureReadStatus.Valid,
     string? DiagnosticError = null,
-    int ErrorHResult = 0);
+    int ErrorHResult = 0,
+    long ConnectionGeneration = 0);

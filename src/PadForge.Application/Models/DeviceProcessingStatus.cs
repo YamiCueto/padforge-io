@@ -7,5 +7,8 @@ public enum DeviceProcessingStatus
     Mapped = 2,
     DisconnectedNeutralized = 3,
     ErrorNeutralized = 4,
-    TransientErrorHeld = 5
+    TransientErrorHeld = 5,
+    NeutralizeFailedRemoved = 6,
+    NeutralizeFaulted = 7,
+    SubmitFailed = 8
 }
