@@ -5,7 +5,7 @@ namespace PadForge.Application.Services;
 
 public static class ExternalProbeResultParser
 {
-    public const int ExpectedSchemaVersion = 2;
+    public const int ExpectedSchemaVersion = 3;
 
     public static ExternalProbeResult Parse(
         int exitCode,
@@ -13,7 +13,8 @@ public static class ExternalProbeResultParser
         string stderr,
         int expectedRoutes,
         string expectedMode = "game",
-        IReadOnlyList<string>? expectedPhysicalKeys = null)
+        IReadOnlyList<string>? expectedPhysicalKeys = null,
+        IReadOnlyList<string>? expectedVirtualIds = null)
     {
         if (string.IsNullOrWhiteSpace(stdout))
         {
@@ -86,6 +87,10 @@ public static class ExternalProbeResultParser
                 || !TryGetInt(root, "AccessibleVirtualCount", out var accessibleVirtual)
                 || !TryGetBool(root, "HasIdentityOverlap", out var hasIdentityOverlap)
                 || !TryGetBool(root, "ExpectedPhysicalKeysMatched", out var expectedKeysMatched)
+                || !TryGetBool(root, "ExpectedVirtualIdsMatched", out var expectedVirtualIdsMatched)
+                || !TryGetInt(root, "ForeignVirtualCount", out var foreignVirtualCount)
+                || !TryGetBool(root, "TopologyStable", out var topologyStable)
+                || !TryGetStringArray(root, "ObservedVirtualInstanceIds", out var observedVirtualIds)
                 || !TryGetBool(root, "RawInputEnumerationSucceeded", out var rawEnumSucceeded)
                 || !TryGetBool(root, "RawInputPartialFailure", out var rawPartialFailure)
                 || !TryGetInt(root, "RawInputPhysicalCount", out var rawEnumCount)
@@ -123,6 +128,7 @@ public static class ExternalProbeResultParser
                 notFoundPhysical,
                 ambiguousPhysicalErrors,
                 accessibleVirtual,
+                foreignVirtualCount,
                 rawEnumCount,
                 rawOpenCount,
                 rawBlockedCount,
@@ -176,6 +182,14 @@ public static class ExternalProbeResultParser
                 }
             }
 
+            var observedVirtualsOk = true;
+            if (expectedVirtualIds is { Count: > 0 })
+            {
+                var expectedVirtualSet = new HashSet<string>(expectedVirtualIds, StringComparer.OrdinalIgnoreCase);
+                var observedVirtualSet = new HashSet<string>(observedVirtualIds, StringComparer.OrdinalIgnoreCase);
+                observedVirtualsOk = observedVirtualSet.SetEquals(expectedVirtualSet);
+            }
+
             var accessLeak = accessiblePhysical > 0
                 || accessiblePhysicalInterfaces > 0
                 || rawOpenCount > 0
@@ -193,9 +207,13 @@ public static class ExternalProbeResultParser
                 && giVirtual == expectedRoutes
                 && giConnected == expectedRoutes;
 
-            var allNonRawLayersIsolated = !hasIdentityOverlap
+            var allNonRawLayersIsolated = topologyStable
+                && !hasIdentityOverlap
                 && expectedKeysMatched
                 && observedKeysOk
+                && expectedVirtualIdsMatched
+                && foreignVirtualCount == 0
+                && observedVirtualsOk
                 && string.IsNullOrWhiteSpace(diErr)
                 && string.IsNullOrWhiteSpace(winMmErr)
                 && xinputCount == expectedRoutes
@@ -252,7 +270,7 @@ public static class ExternalProbeResultParser
                 {
                     return new ExternalProbeResult(
                         ProbeVerdict.Inconclusive,
-                        $"EXIT=0 rechazado por evidencia JSON inconsistente o insuficiente (scenario={scenario}, nonRawIsolated={allNonRawLayersIsolated}, giOk={giIsolated}, rawOk={rawEnumSucceeded}, rawPartial={rawPartialFailure}, rawEnum={rawEnumCount}).",
+                        $"EXIT=0 rechazado por evidencia JSON inconsistente o insuficiente (scenario={scenario}, stable={topologyStable}, virtOk={expectedVirtualIdsMatched && observedVirtualsOk}, foreignVirt={foreignVirtualCount}, nonRawIsolated={allNonRawLayersIsolated}, giOk={giIsolated}, rawOk={rawEnumSucceeded}, rawPartial={rawPartialFailure}, rawEnum={rawEnumCount}).",
                         scenario,
                         stdout,
                         RawInputAccessBlocked: false,
@@ -284,7 +302,7 @@ public static class ExternalProbeResultParser
 
             var message = allNonRawLayersIsolated && rawAccessBlocked
                 ? $"RawInput enumera {rawEnumCount} interfaz(es) física(s), pero el acceso está bloqueado (Win32=5, abiertos=0) en todas las capas. EXIT={exitCode}."
-                : $"La sonda externa devolvió resultado inconcluso (EXIT={exitCode}, scenario={scenario}, nonRawIsolated={allNonRawLayersIsolated}, giOk={giIsolated}, rawOk={rawEnumSucceeded}, rawPartial={rawPartialFailure}, notFound={notFoundPhysical}/{notFoundPhysicalInterfaces}/{rawNotFound}).";
+                : $"La sonda externa devolvió resultado inconcluso (EXIT={exitCode}, scenario={scenario}, stable={topologyStable}, foreignVirt={foreignVirtualCount}, nonRawIsolated={allNonRawLayersIsolated}, giOk={giIsolated}, rawOk={rawEnumSucceeded}, rawPartial={rawPartialFailure}, notFound={notFoundPhysical}/{notFoundPhysicalInterfaces}/{rawNotFound}).";
 
             return new ExternalProbeResult(
                 ProbeVerdict.Inconclusive,

@@ -43,7 +43,9 @@ public sealed record ProbeEvaluationInput(
     int RawInputBlockedPhysicalCount,
     int RawInputNotFoundPhysicalCount,
     int RawInputOtherErrorCount,
-    IReadOnlyList<ProbeHidInterfaceObservation> HidInterfaces);
+    IReadOnlyList<ProbeHidInterfaceObservation> HidInterfaces,
+    IReadOnlyList<string>? ExpectedVirtualInstanceIds = null,
+    bool TopologyStable = true);
 
 public sealed record ProbeEvaluationOutcome(
     string Scenario,
@@ -66,6 +68,10 @@ public sealed record ProbeEvaluationOutcome(
     bool HasIdentityOverlap,
     IReadOnlyList<string> ObservedPhysicalKeys,
     bool ExpectedPhysicalKeysMatched,
+    IReadOnlyList<string> ObservedVirtualInstanceIds,
+    bool ExpectedVirtualIdsMatched,
+    int ForeignVirtualCount,
+    bool TopologyStable,
     IReadOnlyList<string> PhysicalHidLinks);
 
 public static class IsolationProbeEvaluator
@@ -78,6 +84,7 @@ public static class IsolationProbeEvaluator
     {
         ArgumentNullException.ThrowIfNull(input);
 
+        var expectedVirtualIds = input.ExpectedVirtualInstanceIds ?? [];
         var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var physicalInterfacesByKey = new Dictionary<string, List<ProbeHidInterfaceObservation>>(StringComparer.OrdinalIgnoreCase);
         var virtualInterfacesByKey = new Dictionary<string, List<ProbeHidInterfaceObservation>>(StringComparer.OrdinalIgnoreCase);
@@ -218,8 +225,16 @@ public static class IsolationProbeEvaluator
         var accessibleVirtualCount = virtualInterfacesByKey.Values.Count(group => group.Any(i => i.OpenKind == ProbeHandleOpenKind.Opened));
         var hasIdentityOverlap = physicalIds.Overlaps(virtualIds) || physicalKeys.Overlaps(virtualKeys);
         var observedPhysicalKeys = physicalKeys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToArray();
-        var expectedMatched = input.ExpectedPhysicalKeys.Count == 0
+        var observedVirtualInstanceIds = virtualIds.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToArray();
+        var expectedPhysicalMatched = input.ExpectedPhysicalKeys.Count == 0
             || input.ExpectedPhysicalKeys.All(expected => physicalKeys.Contains(expected));
+
+        var expectedVirtualSet = new HashSet<string>(expectedVirtualIds, StringComparer.OrdinalIgnoreCase);
+        var expectedVirtualMatched = expectedVirtualIds.Count == 0
+            || expectedVirtualIds.All(expected => virtualIds.Contains(expected));
+        var foreignVirtualCount = expectedVirtualIds.Count == 0
+            ? 0
+            : virtualIds.Count(id => !expectedVirtualSet.Contains(id));
 
         var scenario = ClassifyScenario(
             input,
@@ -234,7 +249,9 @@ public static class IsolationProbeEvaluator
             blockedPhysicalCount,
             accessibleVirtualCount,
             hasIdentityOverlap,
-            expectedMatched);
+            expectedPhysicalMatched,
+            expectedVirtualMatched,
+            foreignVirtualCount);
 
         var (verdict, exitCode) = EvaluateVerdict(input.ExpectedMode, scenario);
 
@@ -258,7 +275,11 @@ public static class IsolationProbeEvaluator
             accessibleVirtualCount,
             hasIdentityOverlap,
             observedPhysicalKeys,
-            expectedMatched,
+            expectedPhysicalMatched,
+            observedVirtualInstanceIds,
+            expectedVirtualMatched,
+            foreignVirtualCount,
+            input.TopologyStable,
             physicalHidLinks.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToArray());
     }
 
@@ -275,7 +296,9 @@ public static class IsolationProbeEvaluator
         int blockedPhysicalCount,
         int accessibleVirtualCount,
         bool hasIdentityOverlap,
-        bool expectedMatched)
+        bool expectedPhysicalMatched,
+        bool expectedVirtualMatched,
+        int foreignVirtualCount)
     {
         var isGameMode = string.Equals(input.ExpectedMode, "game", StringComparison.OrdinalIgnoreCase);
 
@@ -287,6 +310,11 @@ public static class IsolationProbeEvaluator
         if (isGameMode && (accessiblePhysicalInterfaceCount > 0 || input.GameInputPhysicalCount > 0))
         {
             return "GAME_MODE_PHYSICAL_ACCESS_LEAK";
+        }
+
+        if (!input.TopologyStable)
+        {
+            return "INCONCLUSIVE_UNSTABLE_TOPOLOGY";
         }
 
         if (hasIdentityOverlap)
@@ -316,9 +344,14 @@ public static class IsolationProbeEvaluator
             return "INCONCLUSIVE_HANDLE_ERRORS";
         }
 
-        if (input.ExpectedPhysicalKeys.Count > 0 && !expectedMatched)
+        if (input.ExpectedPhysicalKeys.Count > 0 && !expectedPhysicalMatched)
         {
             return "INCONCLUSIVE_EXPECTED_IDENTITY_MISMATCH";
+        }
+
+        if (input.ExpectedVirtualInstanceIds is { Count: > 0 } && (!expectedVirtualMatched || foreignVirtualCount > 0))
+        {
+            return "INCONCLUSIVE_VIRTUAL_IDENTITY_MISMATCH";
         }
 
         var giConsistent = input.GameInputPhysicalCount + input.GameInputVirtualCount + input.GameInputOtherCount == input.GameInputConnectedCount;
@@ -333,7 +366,11 @@ public static class IsolationProbeEvaluator
             && input.GameInputVirtualCount == input.ExpectedRoutes
             && input.GameInputConnectedCount == input.ExpectedRoutes;
 
-        var handlesAndApisIsolated = physicalCount == input.ExpectedRoutes
+        var handlesAndApisIsolated = input.TopologyStable
+            && expectedPhysicalMatched
+            && expectedVirtualMatched
+            && foreignVirtualCount == 0
+            && physicalCount == input.ExpectedRoutes
             && blockedPhysicalCount == input.ExpectedRoutes
             && physicalInterfaceCount >= input.ExpectedRoutes
             && blockedPhysicalInterfaceCount == physicalInterfaceCount

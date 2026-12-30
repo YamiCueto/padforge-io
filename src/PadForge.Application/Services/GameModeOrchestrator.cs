@@ -111,6 +111,7 @@ public static class GameModeOrchestrator
             catch (Exception ex)
             {
                 engineOk = false;
+                requiresRecovery = true;
                 errors.Add($"Motor: {ex.Message}");
             }
         }
@@ -167,7 +168,7 @@ public static class GameModeOrchestrator
         }
 
         var succeeded = engineOk && neutralizeOk && removeOk && hidHideOk && !requiresRecovery;
-        var summary = BuildStopSummary(isEmergency, succeeded, requiresRecovery, neutralizeOk, removeOk, hidHideOk, remainingVirtuals, errors);
+        var summary = BuildStopSummary(isEmergency, succeeded, requiresRecovery, engineOk, neutralizeOk, removeOk, hidHideOk, remainingVirtuals, errors);
         return new StopOperationResult(
             succeeded,
             requiresRecovery,
@@ -184,6 +185,7 @@ public static class GameModeOrchestrator
         bool isEmergency,
         bool succeeded,
         bool requiresRecovery,
+        bool engineOk,
         bool neutralizeOk,
         bool removeOk,
         bool hidHideOk,
@@ -197,6 +199,11 @@ public static class GameModeOrchestrator
         }
 
         var parts = new List<string>();
+        if (!engineOk)
+        {
+            parts.Add("falló detención del motor");
+        }
+
         if (!neutralizeOk)
         {
             parts.Add("falló neutralización");

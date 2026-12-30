@@ -284,7 +284,8 @@ public sealed class LoggingAndIsolationClassificationTests
             ProbeVerdict.Inconclusive,
             "RawInput sigue enumerando nodos físicos",
             Scenario: "GAME_MODE_RAWINPUT_ENUM_VISIBLE",
-            RawInputAccessBlocked: true);
+            RawInputAccessBlocked: true,
+            AllNonRawLayersIsolated: true);
 
         var blocked = await GameModeOrchestrator.FinalizeIsolationAsync(
             2,

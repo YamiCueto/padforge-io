@@ -24,10 +24,12 @@ public sealed class CaptureSessionService : IDisposable
     private readonly ViGEmVirtualGamepadSink _realViGEmSink;
     private readonly XInputDiagnosticProbe _xinputProbe;
     private readonly DeviceIsolationService _isolationService;
+    private readonly Win32PnPDeviceEnumerator _pnpEnumerator;
     private readonly IStructuredLogger _logger;
     private readonly RemappingEngineService _previewEngine;
     private readonly RemappingEngineService _realRoutingEngine;
     private readonly RateLimitedHealthReporter _healthReporter;
+    private readonly RouteFaultRecoveryCoordinator _routeFaultRecovery;
     private readonly SemaphoreSlim _sessionGate = new(1, 1);
     private readonly object _gate = new();
     private RemappingCoordinator _previewCoordinator;
@@ -55,7 +57,8 @@ public sealed class CaptureSessionService : IDisposable
         ViGEmVirtualGamepadSink realViGEmSink,
         XInputDiagnosticProbe xinputProbe,
         DeviceIsolationService isolationService,
-        IStructuredLogger? logger = null)
+        IStructuredLogger? logger = null,
+        Win32PnPDeviceEnumerator? pnpEnumerator = null)
     {
         _simulatedSource = simulatedSource;
         _gameInputSource = gameInputSource;
@@ -66,6 +69,7 @@ public sealed class CaptureSessionService : IDisposable
         _realViGEmSink = realViGEmSink;
         _xinputProbe = xinputProbe;
         _isolationService = isolationService;
+        _pnpEnumerator = pnpEnumerator ?? new Win32PnPDeviceEnumerator();
         _logger = logger ?? NullStructuredLogger.Instance;
 
         _previewEngine = new RemappingEngineService(TimeSpan.FromMilliseconds(4));
@@ -86,6 +90,21 @@ public sealed class CaptureSessionService : IDisposable
                 "HealthSnapshotError",
                 $"Error generando telemetría de salud (acumulados: {count}): {ex.Message}",
                 result: "Error"));
+        _routeFaultRecovery = new RouteFaultRecoveryCoordinator(
+            TryRemoveSingleFaultedVirtualAsync,
+            GetHealthyRealRouteIds,
+            ExecuteSafeFullTeardownFromRecoveryAsync,
+            (mode, message) =>
+            {
+                SetOperationalMode(mode);
+                _logger.Log(
+                    mode == OperationalMode.RecoveryRequired ? StructuredLogLevel.Critical : StructuredLogLevel.Warning,
+                    "GameMode",
+                    "OperationalRecoveryTransition",
+                    message,
+                    result: mode.ToString());
+            },
+            _logger);
     }
 
     public CaptureMode ActiveMode => _activeMode;
@@ -496,6 +515,8 @@ public sealed class CaptureSessionService : IDisposable
                 _previewCoordinator.RegisterOwnedVirtualDevice(virtualId);
             }
 
+            var preExistingVirtualIds = enableIsolation ? SnapshotCurrentVirtualInstanceIds() : [];
+
             virtualsAttempted = true;
             foreach (var virtualId in ownedVirtualIds)
             {
@@ -538,9 +559,23 @@ public sealed class CaptureSessionService : IDisposable
             Volatile.Write(ref _lastActivationCanOfferSupervised, false);
             await Task.Delay(150, cancellationToken).ConfigureAwait(false);
 
+            var postVirtualIds = SnapshotCurrentVirtualInstanceIds();
+            var newlyCreatedVirtualIds = postVirtualIds
+                .Where(id => !preExistingVirtualIds.Contains(id))
+                .OrderBy(id => id, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+
             var finalized = await GameModeOrchestrator.FinalizeIsolationAsync(
                 routes.Count,
-                (expectedRoutes, ct) => VerifyExternalIsolationAsync(expectedRoutes, distinctKeys, ct),
+                (expectedRoutes, ct) => newlyCreatedVirtualIds.Length != expectedRoutes
+                    ? Task.FromResult(new ExternalProbeResult(
+                        ProbeVerdict.Inconclusive,
+                        $"No se pudieron identificar de forma inequívoca los {expectedRoutes} mandos virtuales creados por PADFORGE (observados nuevos: {newlyCreatedVirtualIds.Length}).",
+                        Scenario: "INCONCLUSIVE_VIRTUAL_IDENTITY_MISMATCH",
+                        RawInputAccessBlocked: false,
+                        RawInputAccessLeakDetected: false,
+                        AllNonRawLayersIsolated: false))
+                    : VerifyExternalIsolationAsync(expectedRoutes, distinctKeys, newlyCreatedVirtualIds, ct),
                 () => Volatile.Read(ref _emergencyRequested) != 0,
                 _ => RunIndependentCleanupStagesAsync(hadIsolation: true, stopRealEngine: true, isEmergency: Volatile.Read(ref _emergencyRequested) != 0),
                 cancellationToken,
@@ -699,6 +734,7 @@ public sealed class CaptureSessionService : IDisposable
     private async Task<ExternalProbeResult> VerifyExternalIsolationAsync(
         int expectedRoutes,
         IReadOnlyList<string> expectedPhysicalKeys,
+        IReadOnlyList<string> expectedVirtualIds,
         CancellationToken cancellationToken)
     {
         var probePath = ResolveIsolationProbePath();
@@ -731,6 +767,12 @@ public sealed class CaptureSessionService : IDisposable
                 psi.ArgumentList.Add(key);
             }
 
+            foreach (var virtualId in expectedVirtualIds)
+            {
+                psi.ArgumentList.Add("--expected-virtual-id");
+                psi.ArgumentList.Add(virtualId);
+            }
+
             psi.ArgumentList.Add("--json");
 
             process = Process.Start(psi);
@@ -749,7 +791,7 @@ public sealed class CaptureSessionService : IDisposable
 
             var stdout = await stdoutTask.ConfigureAwait(false);
             var stderr = await stderrTask.ConfigureAwait(false);
-            var result = ExternalProbeResultParser.Parse(process.ExitCode, stdout, stderr, expectedRoutes, "game", expectedPhysicalKeys);
+            var result = ExternalProbeResultParser.Parse(process.ExitCode, stdout, stderr, expectedRoutes, "game", expectedPhysicalKeys, expectedVirtualIds);
 
             _logger.Log(
                 result.Verdict == ProbeVerdict.Pass ? StructuredLogLevel.Information : StructuredLogLevel.Warning,
@@ -923,6 +965,7 @@ public sealed class CaptureSessionService : IDisposable
             stopResult = new StopOperationResult(false, true, false, false, false, false, -1, [ex.Message], $"Error durante parada de emergencia: {ex.Message}");
         }
 
+        TryDisposeStage(() => _routeFaultRecovery.Dispose(), "RouteFaultRecovery", extraErrors);
         TryDisposeStage(() => _healthReporter.Dispose(), "HealthReporter", extraErrors);
         TryDisposeStage(() => _previewEngine.Dispose(), "PreviewEngine", extraErrors);
         TryDisposeStage(() => _realRoutingEngine.Dispose(), "RealRoutingEngine", extraErrors);
@@ -949,14 +992,103 @@ public sealed class CaptureSessionService : IDisposable
 
     private void OnRoutingFaulted(string virtualId, string detail)
     {
-        _logger.Log(
-            StructuredLogLevel.Critical,
-            "GameMode",
-            "RouteFaulted",
-            $"Ruta '{virtualId}' en fallo crítico tras agotar recuperación de salida virtual: {detail}",
-            virtualIdentity: virtualId,
-            result: "RecoveryRequired");
         SetOperationalMode(OperationalMode.RecoveryRequired);
+        _routeFaultRecovery.ScheduleRecovery(virtualId, detail);
+    }
+
+    private HashSet<string> SnapshotCurrentVirtualInstanceIds()
+    {
+        var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var d in _pnpEnumerator.EnumerateHidGamepads())
+        {
+            var identity = _identityResolver.Resolve(d);
+            if (identity.Origin is DeviceOrigin.VirtualKnown or DeviceOrigin.VirtualUnknown
+                && !string.IsNullOrWhiteSpace(identity.InstanceId))
+            {
+                ids.Add(identity.InstanceId);
+            }
+        }
+
+        return ids;
+    }
+
+    private async Task<bool> TryRemoveSingleFaultedVirtualAsync(string virtualId, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _realViGEmSink.RemoveAsync(virtualId, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (_realViGEmSink.ActiveDeviceIds.Contains(virtualId, StringComparer.Ordinal))
+        {
+            return false;
+        }
+
+        lock (_gate)
+        {
+            _previewCoordinator.UnregisterOwnedVirtualDevice(virtualId);
+            _realRoutingCoordinator?.UnregisterOwnedVirtualDevice(virtualId);
+        }
+
+        return true;
+    }
+
+    private IReadOnlyList<string> GetHealthyRealRouteIds()
+    {
+        RemappingCoordinator? coordinator;
+        lock (_gate)
+        {
+            coordinator = _realRoutingCoordinator;
+        }
+
+        if (coordinator is null)
+        {
+            return [];
+        }
+
+        var faulted = new HashSet<string>(coordinator.FaultedVirtualDeviceIds, StringComparer.Ordinal);
+        foreach (var sinkFaulted in _realViGEmSink.FaultedDeviceIds)
+        {
+            faulted.Add(sinkFaulted);
+        }
+
+        return coordinator.ActiveVirtualDeviceIds
+            .Where(id => !faulted.Contains(id))
+            .ToArray();
+    }
+
+    private async Task<StopOperationResult> ExecuteSafeFullTeardownFromRecoveryAsync(CancellationToken cancellationToken)
+    {
+        var entered = await _sessionGate.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
+        if (!entered)
+        {
+            return new StopOperationResult(
+                false,
+                true,
+                false,
+                false,
+                false,
+                false,
+                _realViGEmSink.ActiveDeviceIds.Count,
+                ["Timeout adquiriendo bloqueo de sesión para recuperación."],
+                "Recuperación INCOMPLETA: timeout adquiriendo bloqueo de sesión.");
+        }
+
+        try
+        {
+            var hadIsolation = Volatile.Read(ref _isGameModeActive)
+                || Volatile.Read(ref _isSupervisedDiagnosticActive)
+                || _isolationService.ActiveRecord is not null;
+            return await RunIndependentCleanupStagesAsync(hadIsolation, stopRealEngine: true, isEmergency: false).ConfigureAwait(false);
+        }
+        finally
+        {
+            _sessionGate.Release();
+        }
     }
 
     private async Task StartHealthTelemetryAsync(string modeTag)

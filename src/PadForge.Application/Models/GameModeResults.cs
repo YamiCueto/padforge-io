@@ -16,7 +16,7 @@ public sealed record ExternalProbeResult(
     string? RawDetailsJson = null,
     bool RawInputAccessBlocked = false,
     bool RawInputAccessLeakDetected = false,
-    bool AllNonRawLayersIsolated = true);
+    bool AllNonRawLayersIsolated = false);
 
 public sealed record StopOperationResult(
     bool Succeeded,

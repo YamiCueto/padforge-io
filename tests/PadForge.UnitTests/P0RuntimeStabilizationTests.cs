@@ -385,13 +385,17 @@ public sealed class P0RuntimeStabilizationTests
 
         var validPass = JsonSerializer.Serialize(new
         {
-            SchemaVersion = 2,
+            SchemaVersion = 3,
             Scenario = "GAME_MODE",
             Verdict = "PASS",
             ExitCode = 0,
             ExpectedRoutes = 2,
             ExpectedMode = "game",
             ExpectedPhysicalKeysMatched = true,
+            ExpectedVirtualIdsMatched = true,
+            ForeignVirtualCount = 0,
+            TopologyStable = true,
+            ObservedVirtualInstanceIds = new[] { @"HID\VID_045E&PID_028E&IG_02\3&1&0&0000", @"HID\VID_045E&PID_028E&IG_03\3&2&0&0000" },
             ConnectedXInputCount = 2,
             DirectInputControllerCount = 2,
             WinMmJoystickCount = 2,
@@ -560,7 +564,7 @@ public sealed class P0RuntimeStabilizationTests
             (_, _) =>
             {
                 events.Add("probe");
-                return Task.FromResult(new ExternalProbeResult(ProbeVerdict.Inconclusive, "blocked", "GAME_MODE_RAWINPUT_ENUM_VISIBLE", RawInputAccessBlocked: true));
+                return Task.FromResult(new ExternalProbeResult(ProbeVerdict.Inconclusive, "blocked", "GAME_MODE_RAWINPUT_ENUM_VISIBLE", RawInputAccessBlocked: true, AllNonRawLayersIsolated: true));
             },
             () => false,
             _ => Task.FromResult(new StopOperationResult(true, false, true, true, true, true, 0, [], "cleaned")),

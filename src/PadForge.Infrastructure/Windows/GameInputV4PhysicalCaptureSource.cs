@@ -56,8 +56,6 @@ public sealed unsafe class GameInputV4PhysicalCaptureSource : IInputCaptureSourc
     private readonly GameInputDeviceRegistry _registry;
     private DeviceCallbackDelegate? _deviceCallback;
     private ReadingCallbackDelegate? _readingCallback;
-    private int _isRuntimeAvailable;
-    private int _isReadingCallbackActive;
     private int _lastInitializeHResult;
 
     public GameInputV4PhysicalCaptureSource(
@@ -74,9 +72,15 @@ public sealed unsafe class GameInputV4PhysicalCaptureSource : IInputCaptureSourc
 
     public event Action? FrameAvailable;
 
-    public bool IsRuntimeAvailable => Volatile.Read(ref _isRuntimeAvailable) != 0;
+    public bool IsRuntimeAvailable => _registry.IsRuntimeAvailable;
 
-    public bool IsReadingCallbackActive => Volatile.Read(ref _isReadingCallbackActive) != 0;
+    public bool IsReadingCallbackActive => _registry.IsReadingCallbackActive;
+
+    public bool HasRetainedNativeResources => _registry.HasRetainedNativeResources;
+
+    public bool HasUnregisteredCallbacksRemaining => _registry.HasUnregisteredCallbacksRemaining;
+
+    public IReadOnlyList<string> CleanupErrors => _registry.CleanupErrors;
 
     public int LastInitializeHResult => Volatile.Read(ref _lastInitializeHResult);
 
@@ -113,7 +117,6 @@ public sealed unsafe class GameInputV4PhysicalCaptureSource : IInputCaptureSourc
             Volatile.Write(ref _lastInitializeHResult, hr);
             if (hr != 0 || gi == IntPtr.Zero)
             {
-                Volatile.Write(ref _isRuntimeAvailable, 0);
                 return;
             }
 
@@ -125,7 +128,7 @@ public sealed unsafe class GameInputV4PhysicalCaptureSource : IInputCaptureSourc
             if (hr != 0)
             {
                 Volatile.Write(ref _lastInitializeHResult, hr);
-                Volatile.Write(ref _isRuntimeAvailable, 0);
+                deviceToken = 0;
                 return;
             }
 
@@ -138,50 +141,109 @@ public sealed unsafe class GameInputV4PhysicalCaptureSource : IInputCaptureSourc
             }
 
             committed = _registry.TryCommitInitialization(gi, deviceToken, readingToken);
-            if (committed)
-            {
-                Volatile.Write(ref _isReadingCallbackActive, readingToken != 0 ? 1 : 0);
-                Volatile.Write(ref _isRuntimeAvailable, 1);
-            }
-            else
-            {
-                Volatile.Write(ref _isReadingCallbackActive, 0);
-                Volatile.Write(ref _isRuntimeAvailable, 0);
-            }
         }
         catch (DllNotFoundException)
         {
-            Volatile.Write(ref _isRuntimeAvailable, 0);
             Volatile.Write(ref _lastInitializeHResult, unchecked((int)0x8007007E));
         }
         catch (EntryPointNotFoundException)
         {
-            Volatile.Write(ref _isRuntimeAvailable, 0);
             Volatile.Write(ref _lastInitializeHResult, unchecked((int)0x8007007F));
         }
         finally
         {
             if (!committed)
             {
-                if (gi != IntPtr.Zero)
-                {
-                    if (readingToken != 0)
-                    {
-                        _backend.UnregisterCallback(gi, readingToken);
-                    }
+                CleanupAbortedInitialization(gi, ref deviceToken, ref readingToken);
+            }
+        }
+    }
 
-                    if (deviceToken != 0)
-                    {
-                        _backend.UnregisterCallback(gi, deviceToken);
-                    }
-
-                    _backend.Release(gi);
-                }
-
+    public bool TryRecoverRetainedResources() =>
+        _registry.TryRecoverRetainedResources(
+            _backend.UnregisterCallback,
+            () =>
+            {
                 _readingCallback = null;
                 _deviceCallback = null;
-                _registry.CompleteAbortedInitialization();
+            });
+
+    private void CleanupAbortedInitialization(IntPtr gi, ref ulong deviceToken, ref ulong readingToken)
+    {
+        var errors = new List<string>();
+        var remainingReading = readingToken;
+        var remainingDevice = deviceToken;
+        var retainedGi = IntPtr.Zero;
+
+        try
+        {
+            if (gi != IntPtr.Zero)
+            {
+                if (remainingReading != 0)
+                {
+                    try
+                    {
+                        _backend.UnregisterCallback(gi, remainingReading);
+                        remainingReading = 0;
+                    }
+                    catch (Exception ex)
+                    {
+                        errors.Add($"Abort unregister reading callback {remainingReading} failed: {ex.Message}");
+                    }
+                }
+
+                if (remainingDevice != 0)
+                {
+                    try
+                    {
+                        _backend.UnregisterCallback(gi, remainingDevice);
+                        remainingDevice = 0;
+                    }
+                    catch (Exception ex)
+                    {
+                        errors.Add($"Abort unregister device callback {remainingDevice} failed: {ex.Message}");
+                    }
+                }
+
+                if (remainingReading == 0 && remainingDevice == 0)
+                {
+                    try
+                    {
+                        _backend.Release(gi);
+                    }
+                    catch (Exception ex)
+                    {
+                        retainedGi = gi;
+                        errors.Add($"Abort release GameInput 0x{gi:X} failed: {ex.Message}");
+                    }
+                }
+                else
+                {
+                    retainedGi = gi;
+                }
             }
+
+            if (retainedGi != IntPtr.Zero || remainingDevice != 0 || remainingReading != 0 || errors.Count > 0)
+            {
+                _registry.RecordRetainedNativeResources(retainedGi, remainingDevice, remainingReading, errors);
+            }
+
+            if (remainingReading == 0)
+            {
+                _readingCallback = null;
+            }
+
+            if (remainingDevice == 0)
+            {
+                _deviceCallback = null;
+            }
+
+            readingToken = remainingReading;
+            deviceToken = remainingDevice;
+        }
+        finally
+        {
+            _registry.CompleteAbortedInitialization();
         }
     }
 
@@ -375,8 +437,6 @@ public sealed unsafe class GameInputV4PhysicalCaptureSource : IInputCaptureSourc
             _backend.UnregisterCallback,
             () =>
             {
-                Volatile.Write(ref _isReadingCallbackActive, 0);
-                Volatile.Write(ref _isRuntimeAvailable, 0);
                 _readingCallback = null;
                 _deviceCallback = null;
             });

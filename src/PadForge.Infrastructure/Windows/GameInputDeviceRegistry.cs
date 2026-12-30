@@ -22,8 +22,12 @@ public sealed class GameInputDeviceRegistry
     private readonly ManualResetEventSlim _initCompleted = new(true);
     private readonly ManualResetEventSlim _disposeCompleted = new(false);
     private readonly CaptureMetricsTracker _changeMetrics = new();
+    private readonly List<IntPtr> _retainedDevicePointers = [];
+    private readonly List<string> _cleanupErrors = [];
     private LifecycleState _lifecycleState = LifecycleState.Uninitialized;
     private int _disposed;
+    private int _isRuntimeAvailable;
+    private int _isReadingCallbackActive;
     private int _disconnectCount;
     private int _reconnectCount;
     private long _droppedEvents;
@@ -31,6 +35,9 @@ public sealed class GameInputDeviceRegistry
     private IntPtr _gameInput;
     private ulong _deviceCallbackToken;
     private ulong _readingCallbackToken;
+    private IntPtr _retainedGameInput;
+    private ulong _retainedDeviceToken;
+    private ulong _retainedReadingToken;
 
     public GameInputDeviceRegistry(
         Action<IntPtr> addRef,
@@ -49,6 +56,46 @@ public sealed class GameInputDeviceRegistry
     }
 
     public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+    public bool IsRuntimeAvailable => Volatile.Read(ref _isRuntimeAvailable) != 0;
+
+    public bool IsReadingCallbackActive => Volatile.Read(ref _isReadingCallbackActive) != 0;
+
+    public bool HasRetainedNativeResources
+    {
+        get
+        {
+            lock (_lifecycleGate)
+            {
+                return _retainedGameInput != IntPtr.Zero
+                    || _retainedDeviceToken != 0
+                    || _retainedReadingToken != 0
+                    || _retainedDevicePointers.Count > 0;
+            }
+        }
+    }
+
+    public bool HasUnregisteredCallbacksRemaining
+    {
+        get
+        {
+            lock (_lifecycleGate)
+            {
+                return _retainedDeviceToken != 0 || _retainedReadingToken != 0;
+            }
+        }
+    }
+
+    public IReadOnlyList<string> CleanupErrors
+    {
+        get
+        {
+            lock (_lifecycleGate)
+            {
+                return _cleanupErrors.ToArray();
+            }
+        }
+    }
 
     public int DisconnectCount => Volatile.Read(ref _disconnectCount);
 
@@ -112,8 +159,41 @@ public sealed class GameInputDeviceRegistry
             _deviceCallbackToken = deviceToken;
             _readingCallbackToken = readingToken;
             _lifecycleState = LifecycleState.Initialized;
+            Volatile.Write(ref _isReadingCallbackActive, readingToken != 0 ? 1 : 0);
+            Volatile.Write(ref _isRuntimeAvailable, 1);
             _initCompleted.Set();
             return true;
+        }
+    }
+
+    public void RecordRetainedNativeResources(
+        IntPtr gameInput,
+        ulong deviceToken,
+        ulong readingToken,
+        IEnumerable<string> errors)
+    {
+        lock (_lifecycleGate)
+        {
+            if (gameInput != IntPtr.Zero)
+            {
+                _retainedGameInput = gameInput;
+            }
+
+            if (deviceToken != 0)
+            {
+                _retainedDeviceToken = deviceToken;
+            }
+
+            if (readingToken != 0)
+            {
+                _retainedReadingToken = readingToken;
+            }
+
+            _cleanupErrors.AddRange(errors);
+            if (_lifecycleState == LifecycleState.Disposed && HasRetainedLocked())
+            {
+                _lifecycleState = LifecycleState.DisposeFaulted;
+            }
         }
     }
 
@@ -121,6 +201,8 @@ public sealed class GameInputDeviceRegistry
     {
         lock (_lifecycleGate)
         {
+            Volatile.Write(ref _isReadingCallbackActive, 0);
+            Volatile.Write(ref _isRuntimeAvailable, 0);
             if (_lifecycleState == LifecycleState.Initializing)
             {
                 _lifecycleState = LifecycleState.Uninitialized;
@@ -134,7 +216,7 @@ public sealed class GameInputDeviceRegistry
     {
         lock (_lifecycleGate)
         {
-            if (_lifecycleState is LifecycleState.Disposing or LifecycleState.Disposed)
+            if (_lifecycleState is LifecycleState.Disposing or LifecycleState.Disposed or LifecycleState.DisposeFaulted)
             {
                 return;
             }
@@ -143,6 +225,8 @@ public sealed class GameInputDeviceRegistry
             _deviceCallbackToken = deviceToken;
             _readingCallbackToken = readingToken;
             _lifecycleState = LifecycleState.Initialized;
+            Volatile.Write(ref _isReadingCallbackActive, readingToken != 0 ? 1 : 0);
+            Volatile.Write(ref _isRuntimeAvailable, 1);
             _initCompleted.Set();
         }
     }
@@ -662,7 +746,7 @@ public sealed class GameInputDeviceRegistry
     {
         lock (_lifecycleGate)
         {
-            if (_lifecycleState == LifecycleState.Disposed)
+            if (_lifecycleState is LifecycleState.Disposed or LifecycleState.DisposeFaulted)
             {
                 return new ShutdownPhase1(false, false, false, IntPtr.Zero, 0, 0);
             }
@@ -675,6 +759,8 @@ public sealed class GameInputDeviceRegistry
             var wasInitializing = _lifecycleState == LifecycleState.Initializing;
             _lifecycleState = LifecycleState.Disposing;
             Volatile.Write(ref _disposed, 1);
+            Volatile.Write(ref _isReadingCallbackActive, 0);
+            Volatile.Write(ref _isRuntimeAvailable, 0);
             var gi = _gameInput;
             var readingToken = _readingCallbackToken;
             var deviceToken = _deviceCallbackToken;
@@ -713,12 +799,34 @@ public sealed class GameInputDeviceRegistry
 
         foreach (var ptr in pointersToRelease)
         {
-            _release(ptr);
+            try
+            {
+                _release(ptr);
+            }
+            catch (Exception ex)
+            {
+                lock (_lifecycleGate)
+                {
+                    _retainedDevicePointers.Add(ptr);
+                    _cleanupErrors.Add($"Release device 0x{ptr:X} failed: {ex.Message}");
+                }
+            }
         }
 
         if (gameInputToRelease != IntPtr.Zero)
         {
-            _release(gameInputToRelease);
+            try
+            {
+                _release(gameInputToRelease);
+            }
+            catch (Exception ex)
+            {
+                lock (_lifecycleGate)
+                {
+                    _retainedGameInput = gameInputToRelease;
+                    _cleanupErrors.Add($"Release GameInput 0x{gameInputToRelease:X} failed: {ex.Message}");
+                }
+            }
         }
     }
 
@@ -736,6 +844,11 @@ public sealed class GameInputDeviceRegistry
             return;
         }
 
+        var remainingReadingToken = phase1.ReadingCallbackToken;
+        var remainingDeviceToken = phase1.DeviceCallbackToken;
+        var gameInputToRelease = phase1.GameInputPtr;
+        var canReleaseGameInput = true;
+
         try
         {
             if (phase1.WasInitializing)
@@ -745,29 +858,186 @@ public sealed class GameInputDeviceRegistry
 
             if (phase1.GameInputPtr != IntPtr.Zero)
             {
-                if (phase1.ReadingCallbackToken != 0)
+                if (remainingReadingToken != 0)
                 {
-                    unregisterCallback(phase1.GameInputPtr, phase1.ReadingCallbackToken);
+                    try
+                    {
+                        unregisterCallback(phase1.GameInputPtr, remainingReadingToken);
+                        remainingReadingToken = 0;
+                    }
+                    catch (Exception ex)
+                    {
+                        canReleaseGameInput = false;
+                        lock (_lifecycleGate)
+                        {
+                            _retainedGameInput = phase1.GameInputPtr;
+                            _retainedReadingToken = remainingReadingToken;
+                            _cleanupErrors.Add($"Unregister reading callback {remainingReadingToken} failed: {ex.Message}");
+                        }
+                    }
                 }
 
-                if (phase1.DeviceCallbackToken != 0)
+                if (remainingDeviceToken != 0)
                 {
-                    unregisterCallback(phase1.GameInputPtr, phase1.DeviceCallbackToken);
+                    try
+                    {
+                        unregisterCallback(phase1.GameInputPtr, remainingDeviceToken);
+                        remainingDeviceToken = 0;
+                    }
+                    catch (Exception ex)
+                    {
+                        canReleaseGameInput = false;
+                        lock (_lifecycleGate)
+                        {
+                            _retainedGameInput = phase1.GameInputPtr;
+                            _retainedDeviceToken = remainingDeviceToken;
+                            _cleanupErrors.Add($"Unregister device callback {remainingDeviceToken} failed: {ex.Message}");
+                        }
+                    }
                 }
             }
 
-            CompleteShutdown(phase1.GameInputPtr);
-            onBeforeClearDelegates?.Invoke();
+            CompleteShutdown(canReleaseGameInput ? gameInputToRelease : IntPtr.Zero);
+
+            bool shouldClearDelegates;
+            lock (_lifecycleGate)
+            {
+                shouldClearDelegates = _retainedDeviceToken == 0 && _retainedReadingToken == 0;
+            }
+
+            if (shouldClearDelegates)
+            {
+                onBeforeClearDelegates?.Invoke();
+            }
         }
         finally
         {
             lock (_lifecycleGate)
             {
-                _lifecycleState = LifecycleState.Disposed;
+                _lifecycleState = HasRetainedLocked() ? LifecycleState.DisposeFaulted : LifecycleState.Disposed;
                 _disposeCompleted.Set();
             }
         }
     }
+
+    public bool TryRecoverRetainedResources(Action<IntPtr, ulong> unregisterCallback, Action? onBeforeClearDelegates = null)
+    {
+        IntPtr gi;
+        ulong deviceToken;
+        ulong readingToken;
+        List<IntPtr> devicePtrs;
+
+        lock (_lifecycleGate)
+        {
+            if (!HasRetainedLocked())
+            {
+                return true;
+            }
+
+            gi = _retainedGameInput;
+            deviceToken = _retainedDeviceToken;
+            readingToken = _retainedReadingToken;
+            devicePtrs = _retainedDevicePointers.ToList();
+            _retainedDevicePointers.Clear();
+        }
+
+        if (gi != IntPtr.Zero)
+        {
+            if (readingToken != 0)
+            {
+                try
+                {
+                    unregisterCallback(gi, readingToken);
+                    readingToken = 0;
+                }
+                catch (Exception ex)
+                {
+                    lock (_lifecycleGate)
+                    {
+                        _cleanupErrors.Add($"Retry unregister reading callback {readingToken} failed: {ex.Message}");
+                    }
+                }
+            }
+
+            if (deviceToken != 0)
+            {
+                try
+                {
+                    unregisterCallback(gi, deviceToken);
+                    deviceToken = 0;
+                }
+                catch (Exception ex)
+                {
+                    lock (_lifecycleGate)
+                    {
+                        _cleanupErrors.Add($"Retry unregister device callback {deviceToken} failed: {ex.Message}");
+                    }
+                }
+            }
+        }
+
+        var stillRetainedDevices = new List<IntPtr>();
+        foreach (var ptr in devicePtrs)
+        {
+            try
+            {
+                _release(ptr);
+            }
+            catch (Exception ex)
+            {
+                stillRetainedDevices.Add(ptr);
+                lock (_lifecycleGate)
+                {
+                    _cleanupErrors.Add($"Retry release device 0x{ptr:X} failed: {ex.Message}");
+                }
+            }
+        }
+
+        if (gi != IntPtr.Zero && readingToken == 0 && deviceToken == 0)
+        {
+            try
+            {
+                _release(gi);
+                gi = IntPtr.Zero;
+            }
+            catch (Exception ex)
+            {
+                lock (_lifecycleGate)
+                {
+                    _cleanupErrors.Add($"Retry release GameInput 0x{gi:X} failed: {ex.Message}");
+                }
+            }
+        }
+
+        bool fullyRecovered;
+        bool shouldClearDelegates;
+        lock (_lifecycleGate)
+        {
+            _retainedGameInput = gi;
+            _retainedDeviceToken = deviceToken;
+            _retainedReadingToken = readingToken;
+            _retainedDevicePointers.AddRange(stillRetainedDevices);
+            fullyRecovered = !HasRetainedLocked();
+            shouldClearDelegates = deviceToken == 0 && readingToken == 0;
+            if (fullyRecovered && _disposed != 0)
+            {
+                _lifecycleState = LifecycleState.Disposed;
+            }
+        }
+
+        if (shouldClearDelegates)
+        {
+            onBeforeClearDelegates?.Invoke();
+        }
+
+        return fullyRecovered;
+    }
+
+    private bool HasRetainedLocked() =>
+        _retainedGameInput != IntPtr.Zero
+        || _retainedDeviceToken != 0
+        || _retainedReadingToken != 0
+        || _retainedDevicePointers.Count > 0;
 
     private enum LifecycleState
     {
@@ -775,7 +1045,8 @@ public sealed class GameInputDeviceRegistry
         Initializing = 1,
         Initialized = 2,
         Disposing = 3,
-        Disposed = 4
+        Disposed = 4,
+        DisposeFaulted = 5
     }
 
     public readonly record struct ShutdownPhase1(

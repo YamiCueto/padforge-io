@@ -548,7 +548,7 @@ public sealed class P01AuditRemediationTests
     }
 
     private static string BuildSchemaV2Json(
-        int schemaVersion = 2,
+        int schemaVersion = 3,
         string scenario = "GAME_MODE",
         string verdict = "PASS",
         int exitCode = 0,
@@ -570,6 +570,10 @@ public sealed class P01AuditRemediationTests
             ExpectedMode = "game",
             ExpectedPhysicalKeysMatched = true,
             ObservedPhysicalKeys = new[] { "loc:p1", "loc:p2" },
+            ExpectedVirtualIdsMatched = true,
+            ForeignVirtualCount = 0,
+            TopologyStable = true,
+            ObservedVirtualInstanceIds = new[] { "virt:1", "virt:2" },
             ConnectedXInputCount = 2,
             DirectInputControllerCount = diCount,
             WinMmJoystickCount = 2,

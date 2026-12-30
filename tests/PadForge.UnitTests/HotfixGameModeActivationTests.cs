@@ -17,7 +17,8 @@ public sealed class HotfixGameModeActivationTests
             "RawInput enumera 2 nodos físicos pero acceso bloqueado (Win32=5).",
             Scenario: "GAME_MODE_RAWINPUT_ENUM_VISIBLE",
             RawInputAccessBlocked: true,
-            RawInputAccessLeakDetected: false);
+            RawInputAccessLeakDetected: false,
+            AllNonRawLayersIsolated: true);
 
         var res = await GameModeOrchestrator.FinalizeIsolationAsync(
             2,
@@ -76,7 +77,8 @@ public sealed class HotfixGameModeActivationTests
             "RawInput enumera 2 nodos físicos pero acceso bloqueado (Win32=5).",
             Scenario: "GAME_MODE_RAWINPUT_ENUM_VISIBLE",
             RawInputAccessBlocked: true,
-            RawInputAccessLeakDetected: false);
+            RawInputAccessLeakDetected: false,
+            AllNonRawLayersIsolated: true);
 
         var res = await GameModeOrchestrator.FinalizeIsolationAsync(
             2,

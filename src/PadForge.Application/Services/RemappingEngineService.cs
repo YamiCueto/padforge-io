@@ -10,6 +10,7 @@ public sealed class RemappingEngineService : IDisposable
     private readonly SnapshotPublisher _publisher = new();
     private readonly EngineMetrics _metrics = new();
     private readonly TimeSpan _pollInterval;
+    private readonly TimeSpan _stopTimeout;
     private RemappingCoordinator? _coordinator;
     private IInputCaptureEventSource? _eventSource;
     private CancellationTokenSource? _loopCts;
@@ -18,12 +19,15 @@ public sealed class RemappingEngineService : IDisposable
     private int _state = (int)EngineLifecycleState.Stopped;
     private bool _disposed;
 
-    public RemappingEngineService(TimeSpan? pollInterval = null)
+    public RemappingEngineService(TimeSpan? pollInterval = null, TimeSpan? stopTimeout = null)
     {
         _pollInterval = pollInterval ?? TimeSpan.FromMilliseconds(4);
+        _stopTimeout = stopTimeout ?? TimeSpan.FromSeconds(3);
     }
 
     public EngineLifecycleState State => (EngineLifecycleState)Volatile.Read(ref _state);
+
+    public bool HasActiveLoopTask => _loopTask is { IsCompleted: false };
 
     public SnapshotPublisher Publisher => _publisher;
 
@@ -50,6 +54,23 @@ public sealed class RemappingEngineService : IDisposable
                 return;
             }
 
+            if (_loopTask is { IsCompleted: false })
+            {
+                throw new InvalidOperationException("No se puede iniciar el motor mientras la tarea anterior sigue en ejecución.");
+            }
+
+            if (_loopTask is { IsCompleted: true })
+            {
+                _loopTask = null;
+                _loopCts?.Dispose();
+                _loopCts = null;
+            }
+
+            if (State == EngineLifecycleState.Stopping)
+            {
+                throw new InvalidOperationException("No se puede iniciar el motor mientras se está deteniendo.");
+            }
+
             Volatile.Write(ref _state, (int)EngineLifecycleState.Starting);
             _coordinator = coordinator;
             _emergencyCleanupAsync = emergencyCleanupAsync;
@@ -64,7 +85,7 @@ public sealed class RemappingEngineService : IDisposable
                 TaskCreationOptions.LongRunning,
                 TaskScheduler.Default).Unwrap();
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not InvalidOperationException)
         {
             _metrics.RecordError(ex.Message);
             Volatile.Write(ref _state, (int)EngineLifecycleState.Faulted);
@@ -113,6 +134,9 @@ public sealed class RemappingEngineService : IDisposable
             catch (SemaphoreFullException)
             {
             }
+            catch (ObjectDisposedException)
+            {
+            }
         }
     }
 
@@ -132,7 +156,6 @@ public sealed class RemappingEngineService : IDisposable
         DetachEventSource();
 
         var cts = _loopCts;
-        _loopCts = null;
         if (cts is not null)
         {
             try
@@ -147,16 +170,37 @@ public sealed class RemappingEngineService : IDisposable
         SignalWakeup();
 
         var task = _loopTask;
-        _loopTask = null;
         if (task is not null)
         {
             try
             {
-                await task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+                await task.WaitAsync(_stopTimeout, cancellationToken).ConfigureAwait(false);
             }
             catch (TimeoutException)
             {
-                _metrics.RecordError("Engine loop did not terminate within 3 s stop timeout.");
+                _metrics.RecordError($"Engine loop did not terminate within {_stopTimeout.TotalSeconds:F1} s stop timeout.");
+                Volatile.Write(ref _state, (int)EngineLifecycleState.Faulted);
+
+                if (runEmergencyCleanup && _emergencyCleanupAsync is not null)
+                {
+                    try
+                    {
+                        using var cleanupTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                        await _emergencyCleanupAsync(cleanupTimeout.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        _metrics.RecordError($"Emergency cleanup after stop timeout failed: {ex.Message}");
+                    }
+                }
+
+                throw;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested && !task.IsCompleted)
+            {
+                _metrics.RecordError("Engine stop canceled before loop task terminated.");
+                Volatile.Write(ref _state, (int)EngineLifecycleState.Faulted);
+                throw;
             }
             catch (OperationCanceledException)
             {
@@ -165,8 +209,11 @@ public sealed class RemappingEngineService : IDisposable
             {
                 _metrics.RecordError(ex.Message);
             }
+
+            _loopTask = null;
         }
 
+        _loopCts = null;
         cts?.Dispose();
 
         var coordinator = _coordinator;
@@ -256,8 +303,18 @@ public sealed class RemappingEngineService : IDisposable
         }
 
         _disposed = true;
-        EmergencyStopAsync(CancellationToken.None).GetAwaiter().GetResult();
-        _lifecycleGate.Dispose();
-        _wakeupSignal.Dispose();
+        try
+        {
+            EmergencyStopAsync(CancellationToken.None).GetAwaiter().GetResult();
+        }
+        catch
+        {
+        }
+
+        if (!HasActiveLoopTask)
+        {
+            _lifecycleGate.Dispose();
+            _wakeupSignal.Dispose();
+        }
     }
 }

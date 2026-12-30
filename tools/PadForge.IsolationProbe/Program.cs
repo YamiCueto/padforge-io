@@ -8,7 +8,7 @@ namespace PadForge.IsolationProbe;
 
 internal static class Program
 {
-    public const int SchemaVersion = 2;
+    public const int SchemaVersion = 3;
     public const uint JoyErrNoError = 0;
     public const uint JoyErrParms = 165;
     public const uint JoyErrUnplugged = 167;
@@ -22,6 +22,7 @@ internal static class Program
         var expectedRoutes = ParseExpectedRoutes(args);
         var expectedMode = ParseExpectedMode(args);
         var expectedPhysicalKeys = ParseExpectedPhysicalKeys(args);
+        var expectedVirtualIds = ParseExpectedVirtualIds(args);
 
         var xinputProbe = new XInputDiagnosticProbe();
         var enumerator = new Win32PnPDeviceEnumerator();
@@ -32,6 +33,7 @@ internal static class Program
         var connectedXInput = xinputSlots.Where(s => s.IsConnected).ToArray();
 
         var hidDevices = enumerator.EnumerateHidGamepads();
+        var initialSignature = BuildTopologySignature(xinputSlots, hidDevices);
         var hidObservations = new List<ProbeHidInterfaceObservation>(hidDevices.Count);
         var deviceReports = new List<ProbeDeviceReport>(hidDevices.Count);
 
@@ -148,6 +150,8 @@ internal static class Program
             rawInputDetails.Add(new RawInputAccessDetail(rawPath, r.Kind.ToString(), r.Win32Error, r.Detail));
         }
 
+        var (topologyStable, stabilityChecks) = await VerifyTopologyStabilityAsync(xinputProbe, enumerator, initialSignature);
+
         var eval = IsolationProbeEvaluator.Evaluate(new ProbeEvaluationInput(
             expectedMode,
             expectedRoutes,
@@ -169,7 +173,9 @@ internal static class Program
             rawInputBlocked,
             rawInputNotFound,
             rawInputOtherErrors,
-            hidObservations));
+            hidObservations,
+            expectedVirtualIds,
+            topologyStable));
 
         var report = new ProbeReport(
             SchemaVersion,
@@ -183,6 +189,12 @@ internal static class Program
             expectedPhysicalKeys,
             eval.ObservedPhysicalKeys,
             eval.ExpectedPhysicalKeysMatched,
+            expectedVirtualIds,
+            eval.ObservedVirtualInstanceIds,
+            eval.ExpectedVirtualIdsMatched,
+            eval.ForeignVirtualCount,
+            eval.TopologyStable,
+            stabilityChecks,
             connectedXInput.Length,
             directInputCount,
             directInputError,
@@ -238,6 +250,8 @@ internal static class Program
         Console.WriteLine($"VERDICT={report.Verdict} (EXIT={report.ExitCode})");
         Console.WriteLine($"EXPECTED_ROUTES={report.ExpectedRoutes} EXPECTED_MODE={report.ExpectedMode}");
         Console.WriteLine($"EXPECTED_KEYS_MATCHED={report.ExpectedPhysicalKeysMatched}");
+        Console.WriteLine($"EXPECTED_VIRTUALS_MATCHED={report.ExpectedVirtualIdsMatched} FOREIGN_VIRTUALS={report.ForeignVirtualCount}");
+        Console.WriteLine($"TOPOLOGY_STABLE={report.TopologyStable} CHECKS={report.TopologyStabilityChecks}");
         Console.WriteLine($"PROCESS={report.ProcessPath}");
         Console.WriteLine($"XINPUT={report.ConnectedXInputCount}/4 SLOTS=[{string.Join(",", report.XInputSlots)}]");
         Console.WriteLine($"DIRECTINPUT8={report.DirectInputControllerCount} ERR={report.DirectInputError ?? "none"}");
@@ -390,6 +404,51 @@ internal static class Program
         return keys;
     }
 
+    private static List<string> ParseExpectedVirtualIds(string[] args)
+    {
+        var ids = new List<string>();
+        for (var i = 0; i < args.Length - 1; i++)
+        {
+            if (args[i].Equals("--expected-virtual-id", StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(args[i + 1]))
+            {
+                ids.Add(args[i + 1].Trim());
+            }
+        }
+
+        return ids;
+    }
+
+    private static string BuildTopologySignature(
+        IReadOnlyList<PadForge.Application.Models.XInputSlotSnapshot> slots,
+        IReadOnlyList<DeviceDescriptor> hidDevices)
+    {
+        var slotPart = string.Join(",", slots.Where(s => s.IsConnected).Select(s => s.SlotIndex).OrderBy(x => x));
+        var hidPart = string.Join("|", hidDevices.Select(d => RawInputEnumerator.NormalizePath(string.IsNullOrWhiteSpace(d.DevicePath) ? d.InstanceId : d.DevicePath)).OrderBy(x => x, StringComparer.OrdinalIgnoreCase));
+        return $"S:[{slotPart}]H:[{hidPart}]";
+    }
+
+    private static async Task<(bool Stable, int Checks)> VerifyTopologyStabilityAsync(
+        XInputDiagnosticProbe xinputProbe,
+        Win32PnPDeviceEnumerator enumerator,
+        string initialSignature)
+    {
+        var previous = initialSignature;
+        for (var check = 1; check <= 2; check++)
+        {
+            await Task.Delay(100);
+            var current = BuildTopologySignature(xinputProbe.ReadAllSlots(), enumerator.EnumerateHidGamepads());
+            if (string.Equals(previous, current, StringComparison.OrdinalIgnoreCase))
+            {
+                return (true, check);
+            }
+
+            previous = current;
+        }
+
+        return (false, 2);
+    }
+
     private static HandleOpenResult ProbeReadHandle(string devicePath)
     {
         if (string.IsNullOrWhiteSpace(devicePath))
@@ -529,6 +588,12 @@ internal static class Program
         IReadOnlyList<string> ExpectedPhysicalKeys,
         IReadOnlyList<string> ObservedPhysicalKeys,
         bool ExpectedPhysicalKeysMatched,
+        IReadOnlyList<string> ExpectedVirtualInstanceIds,
+        IReadOnlyList<string> ObservedVirtualInstanceIds,
+        bool ExpectedVirtualIdsMatched,
+        int ForeignVirtualCount,
+        bool TopologyStable,
+        int TopologyStabilityChecks,
         int ConnectedXInputCount,
         int DirectInputControllerCount,
         string? DirectInputError,
